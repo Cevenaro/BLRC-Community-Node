@@ -1,0 +1,857 @@
+"""One BLR.exe dedicated server: boot sequence, state snapshots read from memory, kicks.
+
+Everything here is blocking (process memory access and waiting on the game thread); the supervisor runs it in
+worker threads.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import struct
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..catalog import MODES, find_map
+from .engine import Engine, JOB_DATA, NETDRIVER_MASTERMAP
+from .uobject import Layout, Objects
+from .win32 import Process
+
+# UPackageMap::List is a TArray<FPackageInfo> (not pointers). Verified: List at +0x3c, stride 0x48,
+# Parent (UPackage*) at entry +0x08, Guid at +0x0C (16B), ObjectCount at +0x20. UPackage.NetObjects.Num at +0x74.
+PACKAGEMAP_LIST = 0x3C
+FPACKAGEINFO_STRIDE = 0x48
+FPACKAGEINFO_PARENT = 0x08
+FPACKAGEINFO_GUID = 0x0C
+FPACKAGEINFO_OBJECT_COUNT = 0x20
+UPACKAGE_NETOBJECTS_NUM = 0x74
+MASTERMAP_LIST_LIMIT = 1024
+
+
+@dataclass
+class PlayerState:
+    player_id: int  # PRI.PlayerID, unique per server process
+    user_id: int  # PRI.UniqueId: the account id once the client is logged in to the Main Server, else 0
+    name: str
+    team: int
+    kills: int
+    deaths: int
+    assists: int
+    score: int
+    bot: bool
+    spectator: bool
+    start_time: int
+    inactive: bool = False  # bIsInactive: the statistics record the game keeps for a player who has left
+    controller: int = 0  # FoxPC object address (PRI.Owner)
+    pri: int = 0  # FoxPRI object address
+    round_xp: int = 0  # FoxPRI.TotalExperienceGainedThroughRounds (scaled by GRI private/anticheat modifiers)
+    end_xp: int = 0  # FoxPRI.MatchEndExperience (win/lose/placement XP bonus)
+    bonus_xp: int = 0  # FoxPRI.BonusExperience (personal/team boost XP)
+    game_gp: int = 0  # FoxPRI.CurrentGamePoints (time + kill + end-of-match GP)
+    bonus_gp: int = 0  # FoxPRI.BonusGP (personal/team boost GP)
+    suicides: int = 0  # FoxPRI.Suicides
+    on_winning_team: bool = False  # FoxPRI.bOnWinningTeam
+
+
+@dataclass
+class Snapshot:
+    map: str = ""
+    game: str = ""
+    listening: bool = False
+    match_over: bool = False
+    elapsed: int = 0
+    remaining: int = 0
+    time_limit: int = 0
+    goal_score: int = 0
+    winner_team: int = -1
+    winner_user: int = 0
+    first_place_id: int = -1
+    second_place_id: int = -1
+    third_place_id: int = -1
+    ticks: int = 0  # engine tick counter when the snapshot was taken (the supervisor's watchdog)
+    # NetDriver.ClientConnections. None when that property was not in the layout (fall back to live PRIs).
+    connections: int | None = None
+    # FoxGRI.MenuTimeRemaining. None when that property is not in the layout.
+    menu_time: int | None = None
+    # FoxGRI.GameStatus: 1 intermission, 2 pregame, 3 playing, 4 round over. 0 when the property was not read.
+    game_status: int = 0
+    game_status_known: bool = False
+    game_flow: str = ""  # class of FoxGRI.GameFlow (FoxIntermission, FoxRoundEnd, ...)
+    level: str = ""  # streamed map package, empty while only FoxEntry is loaded
+    levels: list[str] = field(default_factory=list)
+    next_map_index: int | None = None
+    next_next_map_index: int | None = None
+    next_game_class: str = ""
+    countdown_started: bool = False
+    min_to_start: int | None = None
+    player_wait: float | None = None
+    net_driver: int = 0
+    gri_addr: int = 0
+    game_addr: int = 0
+    connection_ids: list[int] = field(default_factory=list)
+    players: list[PlayerState] = field(default_factory=list)
+
+    @property
+    def occupied(self) -> bool:
+        """Someone is still on the server. Prefer the net driver's connection list: at the end of a match the
+        scoreboard keeps the connection and marks the PRI inactive, which `humans` does not count."""
+        if self.connections is not None:
+            return self.connections > 0
+        return bool(self.humans)
+
+    @property
+    def humans(self) -> list[PlayerState]:
+        """Connected human players: spectators included (they hold a slot and an admission ticket), inactive records
+        excluded (that is what the game keeps of someone who already left)."""
+        return [p for p in self.players if not p.bot and not p.inactive]
+
+    @property
+    def inactive(self) -> list[PlayerState]:
+        """Statistics records of players who have left (their final kills / deaths / score)."""
+        return [p for p in self.players if not p.bot and p.inactive]
+
+    @property
+    def bots(self) -> int:
+        return sum(1 for p in self.players if p.bot)
+
+
+PRI_LIMIT = 512          # PlayerReplicationInfo entries read from the GRI (players, bots, spectators, inactive records)
+MAX_KICK_REASON = 200    # characters of a kick reason copied into the job data block
+
+
+class BootError(Exception):
+    pass
+
+
+class BootCancelled(BootError):
+    """`stop()` / `cancel()` arrived while the server was booting."""
+
+
+class GameProcess:
+    def __init__(self, exe: Path, port: int, url: str, args: str, tick_rate: int, layout_cache: Path,
+                 login_host: str = ""):
+        self.exe, self.port, self.url, self.args = exe, port, url, args
+        self.tick_rate, self.layout_cache = tick_rate, layout_cache
+        self.login_host = login_host  # service host written into the process (no hosts-file entry needed)
+        self.proc: Process | None = None
+        self.engine: Engine | None = None
+        # Held by boot() for its whole run and by stop(); `_cancel` is the cooperative stop request (see boot()).
+        self._lifecycle = threading.RLock()
+        self._cancel = threading.Event()
+        self.objects: Objects | None = None
+        self.layout: Layout | None = None
+        self._classes: dict[str, int] = {}
+        self._providers: dict[str, int] = {}
+        self._provider_warned = False
+        self._entry_flow_done = False
+
+    @property
+    def pid(self) -> int:
+        return self.proc.pid if self.proc else 0
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.alive()
+
+    def exit_code(self) -> int | None:
+        return self.proc.exit_code() if self.proc else None
+
+    def boot(self, timeout: float = 180.0) -> None:
+        """Runs in a worker thread and owns the process until it returns. `stop()` from another thread (or the
+        event loop) cannot interrupt it: it raises the cancel flag and waits for the lifecycle lock, i.e. for this
+        method to notice the flag at its next step (`_check`, the job waits, between the setup phases), terminate
+        what it has created and unwind. So the process handle is never closed under a running boot, and a stop that
+        arrives before the process exists leaves nothing behind (boot then refuses to start)."""
+        with self._lifecycle:
+            if self._cancel.is_set():
+                raise BootCancelled("stopped before boot")
+            try:
+                self._boot(time.time() + timeout)
+            except BaseException:
+                self._terminate()   # a failed or cancelled boot never leaves a process behind
+                raise
+
+    def _boot(self, end: float) -> None:
+        self._cancel_point("launch")
+        self.proc = Process.launch_suspended(str(self.exe), self.args, str(self.exe.parent))
+        self.engine = Engine(self.proc, self._cancel.is_set)
+        self._cancel_point("patching")
+        self.engine.patch(self.login_host)
+        self._cancel_point("hook")
+        self.engine.install_hook(self.tick_rate)
+        self._cancel_point("resume")
+        self.proc.resume()
+        while not (self.engine.gengine() and self.engine.ticks() >= 30):
+            self._check(end, "engine start")
+            time.sleep(0.25)
+        self.objects = Objects(self.proc)
+        self.layout = Layout.resolve(self.proc, self.layout_cache)
+        for prop in ("bIsInactive", "bOnlySpectator"):
+            if self.layout.off("PlayerReplicationInfo", prop) is None:
+                logging.getLogger("blr_node").warning(
+                    f"PlayerReplicationInfo.{prop} not found in the layout: departed players' records "
+                    f"(bIsInactive) and spectators (bOnlySpectator) cannot be told apart from live players")
+        self.engine.refresh_dlc(self.layout.names["RefreshDLC"])
+        self._refresh_dlc_unlockables()
+        self._check(end, "DLC")
+        if not self.engine.mark_dedicated():
+            logging.getLogger("blr_node").warning("no WorldInfo yet: the map will open before NetMode is dedicated")
+        self.engine.exec(f"open {self.url}")
+        target = self.url.split("?")[0].lower()
+        while self.objects.outer_name(self.engine.gworld()).lower() != target or not self.engine.world_info():
+            self._check(end, "map load")
+            time.sleep(0.25)
+        # InitGame has already called SetupLobby. Login has not. Record NetMode before listen() overwrites it.
+        self._log_netmode("after open")
+        self.engine.mark_server()
+        time.sleep(1)
+        self.login_main()
+        self.relisten()
+        if not self.engine.net_driver():
+            raise BootError("net driver missing after listen")
+        self._enter_entry_flow()
+
+    def _refresh_dlc_unlockables(self) -> None:
+        """Rebuild FoxDataStore_Unlockables provider arrays after RefreshDLC() merges DLC FoxMagazine/FoxUnlocks INIs."""
+        if self.proc is None or self.objects is None or self.engine is None:
+            return
+        try:
+            gobj_data = self.proc.u32(0x144F7F0)
+            gobj_num = self.proc.i32(0x144F7F4)
+            ptrs = self.proc.read(gobj_data, gobj_num * 4)
+            store = 0
+            for idx in range(gobj_num):
+                o = struct.unpack_from("<I", ptrs, idx * 4)[0]
+                if o and self.objects.class_name(o) == "FoxDataStore_Unlockables" and self.objects.name(o) != "Default__FoxDataStore_Unlockables":
+                    store = o
+                    break
+            if not store:
+                return
+            nmap = self.objects.names.find({"Registered", "GenerateCachedUnlocks"})
+            if "Registered" not in nmap or "GenerateCachedUnlocks" not in nmap:
+                return
+            # FoxDataStore_Unlockables.Registered appends to UpperBody..Magazine arrays (+0xb4..+0x108) without zeroing Num first.
+            for num_off in (0xB8, 0xC4, 0xD0, 0xDC, 0xE8, 0xF4, 0x100, 0x10C):
+                self.proc.write(store + num_off, b"\x00\x00\x00\x00")
+            target = b"\xbe" + struct.pack("<I", store)
+            self.engine.call_event(target, nmap["Registered"], b"\x00" * 4)
+            self.engine.call_event(target, nmap["GenerateCachedUnlocks"], b"")
+        except Exception as exc:
+            logging.getLogger("blr_node").warning(f"could not refresh DLC unlockables store: {exc}")
+
+    def login_main(self) -> bool:
+        """Log this dedicated server into the Main Server (again). Used at boot and after the Main Server restarts:
+        the game process keeps running, but its login session dies with the Main Server. False when the args or the
+        layout cannot do it. Does not raise for a refused login; the caller logs the bool."""
+        if self.engine is None or self.layout is None:
+            return False
+        login = re.search(r"\?user=([^?\s]+)\?password=(\S+)", self.args)
+        game = self.layout.off("WorldInfo", "Game")
+        online = self.layout.off("GameInfo", "OnlineSub")
+        if not login or game is None or online is None:
+            return False
+        ok = self.engine.login_server(game, online, *login.groups())
+        logging.getLogger("blr_node").info(f"server login for '{login.group(1)}' started: {ok}")
+        return ok
+
+    def _cancel_point(self, step: str) -> None:
+        if self._cancel.is_set():
+            raise BootCancelled(f"stopped during {step}")
+
+    def _check(self, end: float, step: str) -> None:
+        self._cancel_point(step)
+        if not self.proc.alive():
+            raise BootError(f"BLR.exe exited during {step} (code {self.proc.exit_code()})")
+        if time.time() > end:
+            raise BootError(f"timed out during {step}")
+
+    def start_onslaught_wave(self) -> None:
+        """Dedicated Onslaught never leaves the ready lobby (`bForceTournamentMode`), so `StartBots` is never
+        reached and the wave does not spawn. `StartMatchTimer` is the call a spawned player would make; the OS
+        override of `StartBots` queues `SpawnNextWave` from there."""
+        if self.objects is None or self.engine is None or self.layout is None:
+            return
+        index = self.objects.names.find({"StartMatchTimer"}).get("StartMatchTimer")
+        game_off = self.layout.off("WorldInfo", "Game")
+        if not index or game_off is None:
+            raise RuntimeError("StartMatchTimer is not callable on this process")
+        self.engine.call_on_game(index, game_off)
+
+    def relisten(self) -> bool:
+        """Listens whenever the loaded world has no net driver: at boot and after a real LoadMap (that drops the
+        driver, and this build never listens on its own). A FoxEntry stream change does not drop it."""
+        if not self.engine.gworld() or not self.engine.world_info() or self.engine.net_driver():
+            return False
+        self.engine.listen(self.port)
+        return True
+
+    def _log_netmode(self, tag: str) -> None:
+        info = self.engine.world_info() if self.engine else 0
+        mode = self.proc.read(info + 0x418, 1)[0] if info else -1
+        world = self.objects.outer_name(self.engine.gworld()) if self.objects and self.engine else ""
+        logging.getLogger("blr_node").info(
+            f"{tag}: world={world or '-'} NetMode={mode} (0 standalone, 1 dedicated)")
+
+    def _enter_entry_flow(self) -> None:
+        """One LaunchIntermission if FoxEntry is still GameStatus 0 after listen.
+
+        SetupLobby launches intermission only when the map is FoxEntry and NetMode is not standalone.
+        `open` builds a new world, so the NetMode written before `open` does not reach InitGame, and the
+        server login runs later, so it cannot start this lobby. Listen has set NetMode to dedicated by now.
+        A second call would replace GameFlow, so this runs once per process and only from GameStatus 0.
+        """
+        if self._entry_flow_done:
+            return
+        self._entry_flow_done = True
+        log = logging.getLogger("blr_node")
+        self.engine.mark_dedicated()
+        try:
+            snap = self._snapshot()
+        except Exception as ex:
+            log.warning(f"entry flow was not readable after listen: {ex}")
+            return
+        log.info(self._flow_line("boot", snap))
+        if snap.map.lower() != "foxentry" or not snap.game_status_known or snap.game_status == 1:
+            return
+        if snap.game_status != 0:
+            log.warning(f"FoxEntry GameStatus is {snap.game_status}; not calling LaunchIntermission")
+            return
+        if not self._call_gri("LaunchIntermission"):
+            log.warning("FoxEntry GameStatus is 0 and LaunchIntermission was not called")
+            return
+        try:
+            snap = self._snapshot()
+        except Exception as ex:
+            log.warning(f"entry flow was not readable after LaunchIntermission: {ex}")
+            return
+        log.info(self._flow_line("after LaunchIntermission", snap))
+
+    def _call_gri(self, function: str) -> bool:
+        if self.objects is None or self.layout is None or self.engine is None:
+            return False
+        off = self.layout.off("WorldInfo", "GRI")
+        found = self.objects.names.find({function})
+        index = found.get(function)
+        if off is None or not index:
+            logging.getLogger("blr_node").warning(f"{function} is not callable on this process")
+            return False
+        self.engine.call_on_world_field(off, index)
+        return True
+
+    def steer_rotation(self, map_name: str | None, next_name: str | None, game_class: str | None,
+                       min_players: int) -> str:
+        """Points the live intermission at a map and the next GameInfo at a class. Memory writes, not a travel.
+
+        Safe to call on every poll: the same values produce the same note, and a missing GRI returns a note
+        instead of raising (a raise here would look like a dead server to the watchdog).
+        """
+        try:
+            return self._steer_rotation(map_name, next_name, game_class, min_players)
+        except Exception as ex:
+            return f"steer failed: {ex}"
+
+    def _steer_rotation(self, map_name: str | None, next_name: str | None, game_class: str | None,
+                        min_players: int) -> str:
+        gri = self._gri()
+        if not gri:
+            return "no GRI"
+        notes: list[str] = []
+        if map_name:
+            index = self._map_index(map_name)
+            nxt = self._map_index(next_name) if next_name else index
+            if index is None:
+                notes.append(f"no map provider for {map_name}")
+            else:
+                self._write_byte(gri, "FoxGRI", "NextMapIndex", index)
+                self._write_byte(gri, "FoxGRI", "NextNextMapIndex", nxt if nxt is not None else index)
+                notes.append(f"next map {map_name}={index}"
+                             + (f" then {next_name}={nxt}" if next_name and nxt is not None else ""))
+        if game_class:
+            ptr = self._class_ptr(game_class)
+            if not ptr:
+                notes.append(f"no class {game_class}")
+            else:
+                self._write_u32(gri, "FoxGRI", "NextGameClass", ptr)
+                notes.append(f"next class {game_class.split('.')[-1]}")
+        if min_players:
+            flow = self._game_flow()
+            if flow and self.objects.class_name(flow) == "FoxIntermission":
+                self._write_u32(flow, "FoxIntermission", "MinRequiredPlayersToStart", int(min_players))
+                notes.append(f"min players {int(min_players)}")
+            else:
+                notes.append("min players waiting for FoxIntermission")
+        if notes:
+            self._mark_dirty(gri)
+        return ", ".join(notes) or "nothing to steer"
+
+    def _write_byte(self, obj: int, cls: str, prop: str, value: int) -> None:
+        off = self.layout.off(cls, prop)
+        if obj and off is not None:
+            self.proc.write(obj + off, bytes([int(value) & 0xFF]))
+
+    def _write_u32(self, obj: int, cls: str, prop: str, value: int) -> None:
+        off = self.layout.off(cls, prop)
+        if obj and off is not None:
+            self.proc.write(obj + off, struct.pack("<I", int(value) & 0xFFFFFFFF))
+
+    def _mark_dirty(self, gri: int) -> None:
+        off = self.layout.off("Actor", "bNetDirty")
+        mask = self.layout.mask("Actor", "bNetDirty")
+        if not gri or off is None or not mask:
+            return
+        self.proc.write(gri + off, struct.pack("<I", self.proc.u32(gri + off) | mask))
+
+    def _game_flow(self) -> int:
+        gri = self._gri()
+        off = self.layout.off("FoxGRI", "GameFlow") if gri else None
+        return self.proc.u32(gri + off) if gri and off is not None else 0
+
+    def _map_index(self, name: str | None) -> int | None:
+        """Live FoxDataStore_MenuItems provider index. Catalog index only when that table cannot be read."""
+        if not name:
+            return None
+        info = find_map(name)
+        table = self._provider_indexes()
+        keys = [info.package, info.provider, info.name] if info else [name]
+        for key in keys:
+            hit = table.get(key.lower())
+            if hit is not None:
+                return hit
+        if info is not None and not table:
+            return info.index
+        if info is not None and table:
+            logging.getLogger("blr_node").warning(
+                f"{name} is not in the {len(table)} live map providers; not writing a catalog index")
+        return None
+
+    def _provider_indexes(self) -> dict[str, int]:
+        if self._providers:
+            return self._providers
+        log = logging.getLogger("blr_node")
+        gri = self._gri()
+        store_off = self.layout.off("FoxGRI", "MenuItemsDataStore")
+        maps_off = self.layout.off("FoxDataStore_MenuItems", "MapProviders")
+        name_off = self.layout.off("FoxDataProvider_MapInfo", "MapName")
+        if not gri or store_off is None or maps_off is None or name_off is None:
+            if not self._provider_warned:
+                log.warning("map providers are not in the layout; NextMapIndex uses the catalog")
+                self._provider_warned = True
+            return {}
+        store = self.proc.u32(gri + store_off)
+        if not store:
+            if not self._provider_warned:
+                log.warning("FoxGRI.MenuItemsDataStore is null; NextMapIndex uses the catalog")
+                self._provider_warned = True
+            return {}
+        found: dict[str, int] = {}
+        for index, obj in enumerate(self.proc.tarray(store + maps_off, 64)):
+            if not obj:
+                continue
+            label = self.proc.fstring(obj + name_off)
+            if label:
+                found.setdefault(label.lower(), index)
+        if found:
+            self._providers = found
+            log.info("map providers: " + ", ".join(f"{i}:{n}" for n, i in sorted(found.items(), key=lambda item: item[1])))
+        elif not self._provider_warned:
+            log.warning("MapProviders is empty; NextMapIndex uses the catalog until it fills")
+            self._provider_warned = True
+        return found
+
+    def _class_ptr(self, dotted: str) -> int:
+        short = dotted.split(".")[-1]
+        cached = self._classes.get(short)
+        if cached:
+            return cached
+        if self.objects is None:
+            return 0
+        wanted = {mode.game_class.split(".")[-1] for mode in MODES}
+        wanted.add(short)
+        for obj in self.objects.all():
+            name = self.objects.name(obj)
+            if name in wanted and name not in self._classes and self.objects.class_name(obj) == "Class":
+                self._classes[name] = obj
+        return self._classes.get(short, 0)
+
+    @staticmethod
+    def _flow_line(tag: str, snap: "Snapshot") -> str:
+        levels = ",".join(snap.levels) or "-"
+        return (f"{tag}: world={snap.map} gs={snap.game_status} flow={snap.game_flow or '-'} "
+                f"level={snap.level or '-'} levels={levels} game={snap.game} "
+                f"driver={snap.net_driver:#x} gri={snap.gri_addr:#x}")
+
+    def reset_match(self) -> None:
+        """Reloads the current map (what `open <url>` does). Used when nobody is connected: `open` drops the net
+        driver, and `relisten` brings it back. A connected client would be sent back to the main menu."""
+        self.engine.mark_dedicated()
+        self.engine.exec(f"open {self.url}")
+
+    def end_round_to_intermission(self) -> bool:
+        """FoxGame.DelayedBeginRoundEnd(): natively shows after-action, launches FoxRoundEnd, unloads streamed map
+        levels, swaps GameInfo, and returns connected players to FoxEntry intermission without dropping connections."""
+        if self.engine is None or self.layout is None:
+            return False
+        game_off = self.layout.off("WorldInfo", "Game")
+        fn = self.layout.names.get("DelayedBeginRoundEnd")
+        if game_off is None or not fn:
+            return False
+        self.engine.call_on_game(fn, game_off)
+        return True
+
+    def server_travel(self, url: str) -> None:
+        """GameInfo.ProcessServerTravel: tells every connected client to load `url` with this server. `open` is the
+        empty-server reload. The map change drops the net driver and `relisten` brings it back."""
+        self.url = url
+        game = self.layout.off("WorldInfo", "Game")
+        if game is None:
+            raise RuntimeError("WorldInfo.Game was not in the layout")
+        text = url.encode("utf-16-le") + b"\0\0"
+        string_at = self.engine.base + JOB_DATA + 0x20
+        # FString (pointer, count, max) then bAbsolute = false, so the URL's options travel with the map.
+        params = struct.pack("<IiiI", string_at, len(url) + 1, len(url) + 1, 0)
+        data = params.ljust(0x20, b"\0") + text
+        self.engine.call_on_game(self.layout.names["ProcessServerTravel"], game, data)
+        # A dedicated server does not zero this, so the world tick never loads NextURL. The poll
+        # listens again once that load drops the net driver. Listening here would rebind the old map.
+        self._arm_map_switch()
+
+    def _arm_map_switch(self) -> None:
+        info = self.engine.world_info()
+        off = self.layout.off("WorldInfo", "NextSwitchCountdown")
+        if not info or off is None:
+            logging.getLogger("blr_node").warning("NextSwitchCountdown is not in the layout; the map may not change")
+            return
+        self.proc.write(info + off, struct.pack("<f", 1.0))
+
+    def set_intermission(self, next_index: int, next_next_index: int, seconds: int) -> None:
+        """Writes the countdown the scoreboard draws and the two map indexes it shows as next."""
+        with self.proc.strict_reads():
+            self._set_intermission(next_index, next_next_index, seconds)
+
+    def _gri(self) -> int:
+        world = self.engine.gworld()
+        wi = self.engine.world_info()
+        if not world or not wi:
+            return 0
+        return self.proc.u32(wi + self.layout.off("WorldInfo", "GRI"))
+
+    def _set_intermission(self, next_index: int, next_next_index: int, seconds: int) -> None:
+        """Byte fields. A 4-byte write here used to cover CurrentRoundNum, NumRounds and the menu timer."""
+        gri = self._gri()
+        if not gri:
+            return
+        for prop, value in (("NextMapIndex", next_index), ("NextNextMapIndex", next_next_index),
+                            ("MenuTimeRemaining", seconds)):
+            self._write_byte(gri, "FoxGRI", prop, value)
+
+    def cancel(self) -> None:
+        """Asks a running boot (and any waiting job) to give up; returns at once. Permanent: an instance is single-use."""
+        self._cancel.set()
+
+    def stop(self) -> None:
+        """Cancels, waits for a boot worker to unwind, then terminates the process. Idempotent. Blocking."""
+        self._cancel.set()
+        with self._lifecycle:
+            self._terminate()
+
+    def _terminate(self) -> None:
+        """Ends the process and closes its handle. If Windows refuses to end it, the handle is kept and the error
+        raised: the process is still running, so the caller must not release its port or forget it (a later stop
+        retries)."""
+        proc = self.proc
+        if proc is None:
+            return
+        proc.terminate()   # raises WinError when the process cannot be ended
+        self.proc = None
+        proc.close()
+
+    # state
+    def snapshot(self) -> Snapshot:
+        """Match state read from the game's memory. Every read is exact (`strict_reads`): a failed or short read
+        raises instead of turning into zeros, because the supervisor acts on this ("the PRI array is empty" would
+        make everybody leave)."""
+        with self.proc.strict_reads():
+            return self._snapshot()
+
+    def _snapshot(self) -> Snapshot:
+        p, lay, eng = self.proc, self.layout, self.engine
+        driver = eng.net_driver()
+        s = Snapshot(listening=bool(driver), ticks=eng.ticks(), net_driver=driver)
+        world = eng.gworld()
+        wi = eng.world_info()
+        if not world or not wi:
+            return s
+        s.map = self.objects.outer_name(world)
+        ids = self._connection_ids()
+        if ids is not None:
+            s.connections = len(ids)
+            s.connection_ids = ids
+        game = p.u32(wi + lay.off("WorldInfo", "Game"))
+        gri = p.u32(wi + lay.off("WorldInfo", "GRI"))
+        s.game_addr = game
+        s.gri_addr = gri
+        s.game = self.objects.class_name(game)
+        s.levels = self._stream_names(wi)
+        s.level = self._primary_level(s.levels)
+        if not gri:
+            return s
+        flag = lambda obj, cls, prop: bool(obj and lay.off(cls, prop) is not None
+                                           and p.u32(obj + lay.off(cls, prop)) & lay.mask(cls, prop))
+        s.match_over = flag(gri, "GameReplicationInfo", "bMatchIsOver") or flag(game, "FoxGame", "bGameEnded")
+        s.elapsed = p.i32(gri + lay.off("GameReplicationInfo", "ElapsedTime"))
+        s.remaining = p.i32(gri + lay.off("GameReplicationInfo", "RemainingTime"))
+        s.time_limit = p.i32(gri + lay.off("GameReplicationInfo", "TimeLimit"))
+        s.goal_score = p.i32(gri + lay.off("GameReplicationInfo", "GoalScore"))
+        s.menu_time = self._byte(gri, "FoxGRI", "MenuTimeRemaining")
+        status = self._byte(gri, "FoxGRI", "GameStatus")
+        if status is not None:
+            s.game_status, s.game_status_known = status, True
+        flow_off = lay.off("FoxGRI", "GameFlow")
+        flow = p.u32(gri + flow_off) if flow_off is not None else 0
+        if flow:
+            s.game_flow = self.objects.class_name(flow)
+        if s.game_flow == "FoxIntermission":
+            s.min_to_start = self._i32(flow, "FoxIntermission", "MinRequiredPlayersToStart")
+            wait_off = lay.off("FoxIntermission", "PlayerWaitTimer")
+            if wait_off is not None:
+                s.player_wait = p.f32(flow + wait_off)
+            s.countdown_started = flag(flow, "FoxIntermission", "bMatchCountdownStarted")
+        s.next_map_index = self._byte(gri, "FoxGRI", "NextMapIndex")
+        s.next_next_map_index = self._byte(gri, "FoxGRI", "NextNextMapIndex")
+        class_off = lay.off("FoxGRI", "NextGameClass")
+        class_ptr = p.u32(gri + class_off) if class_off is not None else 0
+        if class_ptr:
+            s.next_game_class = self.objects.name(class_ptr)
+        priv_mod = self._f32(gri, "FoxGRI", "PrivateMatchXPModifier")
+        ac_mod = self._f32(gri, "FoxGRI", "AntiCheatDisabledXPModifier")
+        xp_mod = (priv_mod if priv_mod is not None and priv_mod > 0 else 1.0) * (
+            ac_mod if ac_mod is not None and ac_mod > 0 else 1.0)
+        fp = self._i32(gri, "FoxGRI", "FirstPlaceID")
+        sp = self._i32(gri, "FoxGRI", "SecondPlaceID")
+        tp = self._i32(gri, "FoxGRI", "ThirdPlaceID")
+        s.first_place_id = fp if fp is not None else -1
+        s.second_place_id = sp if sp is not None else -1
+        s.third_place_id = tp if tp is not None else -1
+        for pri in p.tarray(gri + lay.off("GameReplicationInfo", "PRIArray"), PRI_LIMIT):
+            s.players.append(self._player(pri, flag, xp_mod))
+        winner = p.u32(gri + lay.off("GameReplicationInfo", "Winner"))
+        if winner:
+            kind = self.objects.class_name(winner)
+            if "PRI" in kind or "PlayerReplicationInfo" in kind:
+                w = self._player(winner, flag, xp_mod)
+                s.winner_team, s.winner_user = w.team, w.user_id
+            elif "Team" in kind:
+                s.winner_team = p.i32(winner + lay.off("TeamInfo", "TeamIndex"))
+        if s.winner_team < 0 and s.winner_user == 0 and (s.match_over or s.game_status == 4):
+            ffa = s.game in ("FoxGameMP_DM", "FoxGameMP_LMS", "FoxGameMP_BO")
+            if not ffa:
+                win_pl = next((pl for pl in s.players if not pl.spectator and pl.on_winning_team and pl.team >= 0), None)
+                if win_pl is not None:
+                    s.winner_team = win_pl.team
+                elif game:
+                    wti = self._i32(game, "FoxGameMP_TDM", "WinningTeamIndex")
+                    if wti is not None and 0 <= wti <= 1:
+                        s.winner_team = wti
+            elif s.first_place_id >= 0:
+                first_pl = next((pl for pl in s.players if pl.player_id == s.first_place_id), None)
+                if first_pl is not None and first_pl.user_id > 0:
+                    s.winner_user = first_pl.user_id
+        return s
+
+    def _connection_ids(self) -> list[int] | None:
+        off = self.layout.off("NetDriver", "ClientConnections")
+        driver = self.engine.net_driver()
+        if off is None or not driver:
+            return None
+        return self.proc.tarray(driver + off, 64)
+
+    def _connections(self) -> int | None:
+        ids = self._connection_ids()
+        return None if ids is None else len(ids)
+
+    def _byte(self, obj: int, cls: str, prop: str) -> int | None:
+        off = self.layout.off(cls, prop)
+        if not obj or off is None:
+            return None
+        raw = self.proc.read(obj + off, 1)
+        return raw[0] if raw else None
+
+    def _i32(self, obj: int, cls: str, prop: str) -> int | None:
+        off = self.layout.off(cls, prop)
+        if not obj or off is None:
+            return None
+        return self.proc.i32(obj + off)
+
+    def _f32(self, obj: int, cls: str, prop: str) -> float | None:
+        off = self.layout.off(cls, prop)
+        if not obj or off is None:
+            return None
+        return self.proc.f32(obj + off)
+
+    def _stream_names(self, world_info: int) -> list[str]:
+        off = self.layout.off("WorldInfo", "StreamingLevels")
+        name_off = self.layout.off("LevelStreaming", "PackageName")
+        if off is None or name_off is None or self.objects is None:
+            return []
+        names = []
+        for level in self.proc.tarray(world_info + off, 64):
+            if not level:
+                continue
+            index = self.proc.i32(level + name_off)
+            label = self.objects.names[index] if index > 0 else ""
+            if label and label != "None":
+                names.append(label)
+        return names
+
+    @staticmethod
+    def _primary_level(names: list[str]) -> str:
+        """The map package among the streamed levels. Pathing, audio and spawn sublevels are not maps."""
+        for name in names:
+            info = find_map(name)
+            if info is not None:
+                return info.package
+        return ""
+
+    def _player(self, pri: int, flag, xp_mod: float = 1.0) -> PlayerState:
+        p, lay = self.proc, self.layout
+        team = p.u32(pri + lay.off("PlayerReplicationInfo", "Team"))
+        assists = lay.off("FoxPRI", "Assists")
+        start = lay.off("PlayerReplicationInfo", "StartTime")
+        owner = lay.off("Actor", "Owner")
+        base_kills = p.i32(pri + lay.off("PlayerReplicationInfo", "Kills"))
+        base_deaths = p.i32(pri + lay.off("PlayerReplicationInfo", "Deaths"))
+        total_kills = max(0, self._i32(pri, "FoxPRI", "TotalKills") or 0)
+        total_deaths = max(0, self._i32(pri, "FoxPRI", "TotalDeaths") or 0)
+        raw_round_xp = max(0, self._i32(pri, "FoxPRI", "TotalExperienceGainedThroughRounds") or 0)
+        raw_end_xp = max(0, self._i32(pri, "FoxPRI", "MatchEndExperience") or 0)
+        raw_bonus_xp = max(0, self._i32(pri, "FoxPRI", "BonusExperience") or 0)
+        game_gp = max(0, self._i32(pri, "FoxPRI", "CurrentGamePoints") or 0)
+        bonus_gp = max(0, self._i32(pri, "FoxPRI", "BonusGP") or 0)
+        suicides = max(0, self._i32(pri, "FoxPRI", "Suicides") or 0)
+        pri_score = int(p.f32(pri + lay.off("PlayerReplicationInfo", "Score")))
+        return PlayerState(
+            player_id=p.i32(pri + lay.off("PlayerReplicationInfo", "PlayerID")),
+            pri=pri,
+            controller=p.u32(pri + owner) if owner is not None else 0,
+            user_id=p.u32(pri + lay.off("PlayerReplicationInfo", "UniqueId")),
+            name=p.fstring(pri + lay.off("PlayerReplicationInfo", "PlayerName")),
+            team=p.i32(team + lay.off("TeamInfo", "TeamIndex")) if team else -1,
+            kills=max(base_kills, total_kills),
+            deaths=max(base_deaths, total_deaths),
+            assists=(p.read(pri + assists, 1) or b"\0")[0] if assists is not None else 0,
+            score=raw_round_xp if raw_round_xp > 0 else pri_score,
+            bot=flag(pri, "PlayerReplicationInfo", "bBot"),
+            spectator=flag(pri, "PlayerReplicationInfo", "bOnlySpectator"),
+            start_time=p.i32(pri + start) if start is not None else 0,
+            inactive=flag(pri, "PlayerReplicationInfo", "bIsInactive"),
+            round_xp=int(raw_round_xp * xp_mod),
+            end_xp=int(raw_end_xp * xp_mod),
+            bonus_xp=int(raw_bonus_xp * xp_mod),
+            game_gp=game_gp,
+            bonus_gp=bonus_gp,
+            suicides=suicides,
+            on_winning_team=flag(pri, "FoxPRI", "bOnWinningTeam"))
+
+    def mounted_dlc_packages(self) -> dict[str, dict]:
+        """Read-only probe of `NetDriver->MasterMap->List` for custom DLC logical packages.
+
+        Returns `{logical_name: {guid, object_count, net_objects}}` for every MasterMap entry whose
+        `ObjectCount > 0`. Used by the Node DLC tab so operators see true replication mount status
+        instead of only boot-timestamp heuristics.
+        """
+        if not self.alive() or self.engine is None or self.objects is None or self.proc is None:
+            return {}
+        try:
+            with self.proc.strict_reads():
+                return self._mounted_dlc_packages()
+        except Exception as exc:
+            logging.getLogger("blr_node").debug("MasterMap probe failed: %s", exc)
+            return {}
+
+    def _mounted_dlc_packages(self) -> dict[str, dict]:
+        driver = self.engine.net_driver()
+        if not driver:
+            return {}
+        master = self.proc.u32(driver + NETDRIVER_MASTERMAP)
+        if not master:
+            return {}
+        head = self.proc.read(master + PACKAGEMAP_LIST, 8)
+        if len(head) < 8:
+            return {}
+        data, num = struct.unpack("<Ii", head)
+        if not data or not 0 < num <= MASTERMAP_LIST_LIMIT:
+            return {}
+        out: dict[str, dict] = {}
+        for i in range(num):
+            entry = data + i * FPACKAGEINFO_STRIDE
+            parent = self.proc.u32(entry + FPACKAGEINFO_PARENT)
+            if not parent:
+                continue
+            name = self.objects.name(parent)
+            if not name or name == "None":
+                continue
+            # FPackageInfo.ObjectCount (+0x20) is often still 0 after AddNetPackages until Uses/Compute;
+            # UPackage.NetObjects.Num (+0x74) is the live replication space (Bow=93, WPN=744, DLC4=138).
+            net_objects = self.proc.i32(parent + UPACKAGE_NETOBJECTS_NUM)
+            object_count = self.proc.i32(entry + FPACKAGEINFO_OBJECT_COUNT)
+            if net_objects <= 0 and object_count <= 0:
+                continue
+            guid_raw = self.proc.read(entry + FPACKAGEINFO_GUID, 16)
+            if len(guid_raw) == 16:
+                g0, g1, g2, g3 = struct.unpack("<IIII", guid_raw)
+                guid_hex = f"{g0:08x}{g1:08x}{g2:08x}{g3:08x}"
+            else:
+                guid_hex = ""
+            out[name] = {
+                "guid": guid_hex,
+                "object_count": int(object_count) if object_count > 0 else int(net_objects),
+                "net_objects": int(net_objects) if net_objects > 0 else int(object_count),
+            }
+        return out
+
+    def read_profile(self, player_id: int) -> bool:
+        with self.proc.strict_reads():
+            return self._read_profile(player_id)
+
+    def _read_profile(self, player_id: int) -> bool:
+        """FoxGame.ReadBasicProfileForPlayer(PRI): makes the server query name, experience, title and clan tag of the
+        player from the Main Server (the stock PostLogin does not reach it here), which also applies them to the PRI."""
+        p, lay = self.proc, self.layout
+        wi = self.engine.world_info()
+        gri = p.u32(wi + lay.off("WorldInfo", "GRI")) if wi else 0
+        if not gri:
+            return False
+        for pri in p.tarray(gri + lay.off("GameReplicationInfo", "PRIArray"), PRI_LIMIT):
+            if p.i32(pri + lay.off("PlayerReplicationInfo", "PlayerID")) == player_id:
+                self.engine.call_on_game(self.layout.names["ReadBasicProfileForPlayer"],
+                                         lay.off("WorldInfo", "Game"), struct.pack("<I", pri))
+                return True
+        return False
+
+    def kick(self, player_id: int, reason: str) -> bool:
+        reason = "".join(c for c in reason if c.isprintable())[:MAX_KICK_REASON]  # fits the job data block
+        with self.proc.strict_reads():
+            return self._kick(player_id, reason)
+
+    def _kick(self, player_id: int, reason: str) -> bool:
+        """AccessControl.KickPlayer(PlayerController, Reason) for the player with that PRI.PlayerID."""
+        p, lay = self.proc, self.layout
+        wi = self.engine.world_info()
+        gri = p.u32(wi + lay.off("WorldInfo", "GRI")) if wi else 0
+        game = p.u32(wi + lay.off("WorldInfo", "Game")) if wi else 0
+        access = p.u32(game + lay.off("GameInfo", "AccessControl")) if game else 0
+        if not gri or not access:
+            return False
+        for pri in p.tarray(gri + lay.off("GameReplicationInfo", "PRIArray"), PRI_LIMIT):
+            if p.i32(pri + lay.off("PlayerReplicationInfo", "PlayerID")) != player_id:
+                continue
+            controller = p.u32(pri + lay.off("Actor", "Owner"))
+            if not controller:
+                return False
+            text = reason.encode("utf-16-le") + b"\0\0"
+            string_at = self.engine.base + JOB_DATA + 0x100
+            params = struct.pack("<IIii", controller, string_at, len(reason) + 1, len(reason) + 1) + bytes(4)
+            data = params.ljust(0x100, b"\0") + text
+            out = self.engine.call_event(b"\xbe" + struct.pack("<I", access), lay.names["KickPlayer"], data)
+            return struct.unpack_from("<I", out, 16)[0] != 0
+        return False

@@ -1,0 +1,29 @@
+# BLRC Community Node — Docker Compose
+# 1. Supply unmodified BLR v1.40 'Live' files in ./client (or trim them via `build-client`, see README.md).
+# 2. Copy .env.example to .env and configure BLR_MAIN_SERVER and BLR_NODE_PUBLIC_HOST.
+# 3. Start with: docker compose up -d && docker compose logs -f
+
+services:
+  blr-node:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: blrc-community-node:v1.07
+    container_name: blrc-community-node
+    init: true
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      # Local Web Panel — bound to 127.0.0.1 by default (use SSH tunnel on remote VPS, or set BLR_PANEL_BIND=0.0.0.0 on trusted LAN)
+      - "${BLR_PANEL_BIND:-127.0.0.1}:5176:5176/tcp"
+      # Server browser latency ping responder (forward on router/firewall)
+      - "8999:8999/udp"
+      # Dedicated game server ports (~0.9 GB RAM per active server instance)
+      - "7777-7790:7777-7790/udp"
+    volumes:
+      # Stock BLR v1.40 'Live' directory (Binaries/Win32/BLR.exe, Engine/, FoxGame/)
+      - ./client:/client
+      # Persistent node state (config.toml, Ed25519 keypair, panel login, server rotation, logs)
+      - ./node-data:/data

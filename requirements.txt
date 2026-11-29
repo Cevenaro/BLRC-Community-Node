@@ -1,0 +1,4 @@
+# Tested with Python 3.13: websockets 17.4, cryptography 50.0.2, certifi.
+websockets>=14,<18     # asyncio WebSocket client for Main Server /node API
+cryptography>=42,<51   # Ed25519 node identity keypair & handshake signing
+certifi>=2024.2.2      # root CA bundle for wss:// under Windows Python in Wine

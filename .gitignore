@@ -1,0 +1,47 @@
+# Local configuration and runtime secrets (never commit)
+config.toml
+config.toml.bak
+.env
+data/
+node-data/
+logs/
+builds/
+wheels/
+deploy/wheels/
+SHA256SUMS
+/install-linux.sh
+
+# Ignore game binaries in client/, but keep the empty directory hints & README.txt tracked
+client/*
+!client/README.txt
+!client/Binaries/
+client/Binaries/*
+!client/Binaries/Win32/
+client/Binaries/Win32/*
+!client/Binaries/Win32/.gitkeep
+!client/Engine/
+client/Engine/*
+!client/Engine/.gitkeep
+!client/FoxGame/
+client/FoxGame/*
+!client/FoxGame/.gitkeep
+
+# Keys and certificates
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Python & Node build caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+ui/node_modules/
+
+# Archives and dumps
+*.7z
+*.zip
+*.tar
+*.tgz
+*.dmp

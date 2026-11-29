@@ -1,0 +1,50 @@
+# BLRC Community Node configuration
+# Copy to config.toml and edit [node], [main_server], and [game] exe (Docker seeds /data/config.toml automatically on first boot).
+# No password or token is needed: the node generates its own Ed25519 keypair in data/node.key on first start
+# and pairs with your Main Server via the /node/join onboarding endpoint.
+# After you edit servers in the Web Panel, the persistent server list is saved in data/servers.json.
+
+[node]
+name = "Community Node"         # Shown in the server browser owner column (1-64 chars)
+region = "US"                   # Region code: US, EU, AU, ASIA, SA, etc.
+public_host = "127.0.0.1"       # Address players connect to (set to your public IP/domain for internet play, or 127.0.0.1 for local play)
+auto_onboard = true             # Automatically request onboarding with Main Server on first start
+remote_control = false          # Opt-in Main Server remote management (community nodes default to false)
+
+[main_server]
+url = "ws://127.0.0.1:9010/node"
+heartbeat = 10                  # Seconds between status heartbeats
+
+[game]
+exe = 'C:\Games\Blacklight Retribution\Live\Binaries\Win32\BLR.exe'  # Stock v1.40 BLR.exe (Docker uses Z:\client\Binaries\Win32\BLR.exe)
+args = "-unattended"
+tick_rate = 30                  # Server simulation frames per second
+port_range = [7777, 7790]       # UDP ports for game instances (forward these + UDP 8999 in your firewall/router)
+max_servers = 4                 # Maximum game server instances on this host (~0.9 GB RAM per instance)
+boot_concurrency = 2            # Simultaneous game boots (keep at 2-3 on Linux/Wine/Docker; 0 = unlimited)
+boot_timeout = 180              # Seconds allowed for DLC mount and initial FoxEntry load
+data_source = "shim"            # Local join-ticket shim on 127.0.0.1:9000-9003 (no game account needed)
+poll = 2.0                      # Seconds between memory state polls
+
+[panel]                         # Local owner management web UI (keep on LAN/localhost; do NOT port-forward 5176 to the public internet)
+host = "0.0.0.0"
+port = 5176
+
+[shim]
+host = "127.0.0.1"
+server_user_id = 1004
+ticket_ttl = 300
+ticket_timeout = 8
+
+# Initial server instances (manageable live from the Web Panel > Game servers tab after first boot).
+[[servers]]
+name = "Community TDM"
+map = "HeloDeck"                # HeloDeck, Metro, Vertigo, OffShore, HeavyMetal, Deadlock, SeaPort, Slumlord, ...
+mode = "TDM"                    # DM, TDM, KC, CP, TKOTH, CTF, CTDM, SND, LTS, LMS, EOTS, PL, OS
+max_players = 16                # Total slots (bots count toward max_players; use 32 if running 16 bots)
+bots = 8
+min_players = 1                 # Humans needed in FoxIntermission to start the match countdown (0 = game default 2)
+goal_score = 0                  # 0 = mode default
+time_limit = 0                  # Minutes, 0 = mode default
+password = ""
+port = 0                        # 0 = first free UDP port in port_range

@@ -1,0 +1,20 @@
+# BLRC Community Node — Docker Compose
+services:
+  blr-node:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: blrc-community-node:v1.07
+    container_name: blrc-community-node
+    init: true
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "${BLR_PANEL_BIND:-127.0.0.1}:5176:5176/tcp"
+      - "8999:8999/udp"
+      - "7777-7790:7777-7790/udp"
+    volumes:
+      - ../client:/client
+      - ../node-data:/data

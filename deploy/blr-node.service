@@ -1,0 +1,21 @@
+# Systemd unit for BLR Community Node (Wine + Xvfb on Debian/Ubuntu).
+# Installed automatically by deploy/install-linux.sh.
+[Unit]
+Description=BLR Community Dedicated Server Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=blr
+Environment=WINEPREFIX=/opt/blr/wine
+Environment=WINEDEBUG=-all
+Environment=WINEDLLOVERRIDES=mscoree,mshtml=
+WorkingDirectory=/opt/blr/blr-node
+ExecStart=/usr/bin/xvfb-run -a /usr/bin/wine python -u -m blr_node run
+Restart=always
+RestartSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
