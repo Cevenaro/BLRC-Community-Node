@@ -100,7 +100,7 @@ chown "$SVC_USER:$SVC_USER" "$PREFIX"
 
 rm -rf "$PREFIX/blr-node.new"
 install -d "$PREFIX/blr-node.new"
-for item in blr_node deploy config.example.toml requirements.txt; do
+for item in blr_node deploy tests config.example.toml requirements.txt; do
   [ -e "$NODE_SRC/$item" ] && cp -a "$NODE_SRC/$item" "$PREFIX/blr-node.new/$item"
 done
 

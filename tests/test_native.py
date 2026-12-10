@@ -259,6 +259,65 @@ class EngineJobTests(unittest.TestCase):
         self.assertIn(expected, code)
         self.assertNotIn(b"\x3b\x05" + struct.pack("<I", NET_OBJECT_NOTIFIES + 8), code)
 
+    def test_onslaught_tournament_flags_and_ensure_ready(self):
+        """Clearing Default__FoxGameMP_OS.bForceTournamentMode, WorldInfo.bTournamentMode, and Game.bForceTournamentMode
+        must clear only their bitmasks, and ensure_onslaught_ready must call StartMatch + EndGameLobby."""
+        import struct
+        from blr_node.game.process import GameProcess
+        from blr_node.game.uobject import Layout
+
+        cdo_addr, wi_addr, game_addr = 0x20001000, 0x20002000, 0x20003000
+        self.proc.mem[cdo_addr + 0x50] = 0x00000015   # bit 0x4 (bForceTournamentMode) + neighbor bits 0x1, 0x10
+        self.proc.mem[wi_addr + 0x100] = 0x00000022   # bit 0x2 (bTournamentMode) + neighbor bit 0x20
+        self.proc.mem[wi_addr + 0x440] = game_addr    # WorldInfo.Game
+        self.proc.mem[game_addr + 0x50] = 0x0000000C  # bit 0x4 (bForceTournamentMode) + neighbor bit 0x8
+
+        class FakeObjects:
+            def all(self):
+                return [0x20000000, cdo_addr]
+
+            def name(self, o):
+                return "Default__FoxGameMP_OS" if o == cdo_addr else "Other"
+
+            def class_name(self, o):
+                return "FoxGameMP_OS" if o == cdo_addr else "Object"
+
+        calls: list[tuple] = []
+
+        class FakeEngine:
+            def world_info(self):
+                return wi_addr
+
+            def call_on_game(self, fn, game_off, params=b""):
+                calls.append(("game", fn, game_off))
+                return b""
+
+            def call_on_world_field(self, field_off, fn, params=b""):
+                calls.append(("world_field", field_off, fn))
+                return b""
+
+        gp = GameProcess(Path("BLR.exe"), 7777, "FoxEntry", "", 30, Path("layout.json"))
+        gp.proc = self.proc
+        gp.objects = FakeObjects()
+        gp.engine = FakeEngine()
+        gp.layout = Layout(
+            offsets={
+                "WorldInfo.Game": [0x440, 0],
+                "WorldInfo.GRI": [0x414, 0],
+                "WorldInfo.bTournamentMode": [0x100, 0x2],
+                "FoxGame.bForceTournamentMode": [0x50, 0x4],
+            },
+            names={"StartMatch": 111, "EndGameLobby": 222},
+        )
+
+        self.assertTrue(gp._clear_onslaught_tournament_default())
+        self.assertEqual(struct.unpack("<I", self.proc.blobs[cdo_addr + 0x50])[0], 0x00000011)
+
+        self.assertTrue(gp.ensure_onslaught_ready())
+        self.assertEqual(struct.unpack("<I", self.proc.blobs[wi_addr + 0x100])[0], 0x00000020)
+        self.assertEqual(struct.unpack("<I", self.proc.blobs[game_addr + 0x50])[0], 0x00000008)
+        self.assertEqual(calls, [("game", 111, 0x440), ("world_field", 0x414, 222)])
+
 
 class OutboxTests(unittest.TestCase):
     def setUp(self):

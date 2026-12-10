@@ -182,6 +182,7 @@ ROTATION_PRESETS: tuple[dict, ...] = (
         "mode": "OS",
         "maps": ["Centre"],
         "max_players": 4,
+        "min_players": 1,
         "bots": 0,
     },
     {

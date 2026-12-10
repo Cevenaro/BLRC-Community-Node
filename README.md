@@ -1,6 +1,6 @@
 # BLRC Community Node
 
-**Version:** `BLRC Community Node v1.07`
+**Version:** `BLRC Community Node v1.09`
 
 Standalone dedicated server supervisor and local management panel for **Blacklight: Retribution v1.40**, supporting **Docker**, **native Linux (Debian / Ubuntu via Wine + Xvfb)**, and **Windows**.
 

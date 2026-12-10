@@ -44,6 +44,7 @@ class RunGame:
         self.steers: list[tuple] = []
         self.round_ends: list[int] = []
         self.kicks: list[tuple] = []
+        self.onslaught_ready: list[str] = []
         self.cancelled = threading.Event()
         RunGame.instances.append(self)
 
@@ -90,9 +91,9 @@ class RunGame:
         self.kicks.append((player_id, reason))
         return True
 
-    def start_onslaught_wave(self):
-        self.waves = getattr(self, "waves", [])
-        self.waves.append(self.next.map)
+    def ensure_onslaught_ready(self):
+        self.onslaught_ready.append(self.next.level)
+        return True
 
     def read_profile(self, player_id):
         return True
@@ -114,9 +115,14 @@ class RuntimeBase(unittest.IsolatedAsyncioTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         cfg = config_mod.Config(path=Path(tmp.name) / "config.toml", data_dir=Path(tmp.name) / "data")
-        cfg.blr_exe, cfg.max_servers, cfg.port_range, cfg.boot_timeout = "BLR.exe", 3, (7777, 7779), 30
+        cfg.blr_exe = str(Path(tmp.name) / "Live" / "Binaries" / "Win32" / "BLR.exe")
+        cfg.max_servers, cfg.port_range, cfg.boot_timeout = 3, (7777, 7779), 30
         cfg.poll, cfg.watchdog_seconds, cfg.operation_deadline, cfg.max_poll_failures = 0.05, 0.4, 0.4, 3
         self.cfg = cfg
+        from blr_node import crashlog as crashlog_mod
+        old_docs = crashlog_mod._user_docs_logs_dir
+        crashlog_mod._user_docs_logs_dir = lambda: None
+        self.addCleanup(setattr, crashlog_mod, "_user_docs_logs_dir", old_docs)
         self.events: list[dict] = []
         self.emit_error: Exception | None = None
 
@@ -218,18 +224,101 @@ class WatchdogTests(RuntimeBase):
         self.assertTrue(info["stale"])
         self.assertGreaterEqual(info["snapshot_age"], 59)
 
-    async def test_onslaught_wave_starts_once_a_human_is_in(self):
-        slot = await self.sup.start(self.spec())
+    async def test_onslaught_never_triggers_in_foxentry_intermission(self):
+        slot = await self.sup.start(config_mod.ServerSpec(name="os", map="Centre", mode="OS"))
         game = slot.game
-        game.next = Snapshot(map="Centre", game="FoxGameMP_OS", players=[pri()])
+        game.next = Snapshot(map="FoxEntry", level="", game="FoxGameMP_OS",
+                             game_status=1, game_status_known=True, players=[pri()])
         await self.sup._poll(slot)
+        game.next = Snapshot(map="FoxEntry", level="", game="FoxGameMP_OS",
+                             game_status=2, game_status_known=True, players=[pri()])
         await self.sup._poll(slot)
-        self.assertEqual(game.waves, ["Centre"])
-        game.next = Snapshot(map="Centre", game="FoxGameMP_OS", match_over=True, players=[pri()])
+        self.assertEqual(game.onslaught_ready, [])
+        self.assertEqual(game.round_ends, [])
+
+    async def test_onslaught_gs2_fallback_runs_only_on_streamed_map(self):
+        slot = await self.sup.start(config_mod.ServerSpec(name="os", map="Centre", mode="OS"))
+        game = slot.game
+        game.next = Snapshot(map="FoxEntry", level="Centre", game="FoxGameMP_OS",
+                             game_status=2, game_status_known=True, players=[pri()])
         await self.sup._poll(slot)
-        game.next = Snapshot(map="Centre", game="FoxGameMP_OS", players=[pri()])
+        self.assertEqual(game.onslaught_ready, ["Centre"])
+        game.next = Snapshot(map="FoxEntry", level="Centre", game="FoxGameMP_OS",
+                             game_status=3, game_status_known=True, match_has_begun=True, players=[pri()])
         await self.sup._poll(slot)
-        self.assertEqual(game.waves, ["Centre", "Centre"])
+        self.assertEqual(game.onslaught_ready, ["Centre"])
+        game.next = Snapshot(map="FoxEntry", level="Centre", game="FoxGameMP_OS",
+                             game_status=2, game_status_known=True, match_over=True, players=[pri()])
+        await self.sup._poll(slot)
+        self.assertEqual(game.onslaught_ready, ["Centre"])
+
+    async def test_onslaught_abandoned_resets_to_intermission_after_grace_period(self):
+        old_grace = supervisor_mod.OS_EMPTY_RESET_SECONDS
+        supervisor_mod.OS_EMPTY_RESET_SECONDS = 0.08
+        self.addCleanup(setattr, supervisor_mod, "OS_EMPTY_RESET_SECONDS", old_grace)
+
+        slot = await self.sup.start(config_mod.ServerSpec(name="os", map="Centre", mode="OS"))
+        slot.match_id = "os-match"
+        game = slot.game
+
+        # Human joins and plays on streamed Centre.
+        game.next = Snapshot(map="FoxEntry", level="Centre", game="FoxGameMP_OS",
+                             game_status=3, game_status_known=True, match_has_begun=True,
+                             connections=1, players=[pri(1000, 3)])
+        await self.sup._poll(slot)
+        self.assertEqual(game.round_ends, [])
+
+        # Human leaves early; should wait for the grace period before resetting.
+        game.next = Snapshot(map="FoxEntry", level="Centre", game="FoxGameMP_OS",
+                             game_status=3, game_status_known=True, match_has_begun=True,
+                             connections=0, players=[])
+        await self.sup._poll(slot)
+        self.assertEqual(game.round_ends, [])
+        self.assertGreater(slot.os_empty_since, 0.0)
+
+        await asyncio.sleep(0.1)
+        await self.sup._poll(slot)
+        self.assertEqual(game.round_ends, [1])
+        self.assertTrue(slot.holding_travel)
+        self.assertEqual([e for e in self.events if e["type"] == "match_end"], [])
+
+        # While DelayedBeginRoundEnd is still winding down on gs=3, do not fire a second time.
+        await asyncio.sleep(0.1)
+        await self.sup._poll(slot)
+        self.assertEqual(game.round_ends, [1])
+
+        # Entering gs=4 (FoxRoundEnd) clears holding_travel, then gs=1 returns to intermission.
+        game.next = Snapshot(map="FoxEntry", level="Centre", game="FoxGameMP_OS",
+                             game_status=4, game_status_known=True, match_over=True,
+                             connections=0, players=[])
+        await self.sup._poll(slot)
+        self.assertFalse(slot.holding_travel)
+        game.next = Snapshot(map="FoxEntry", level="", game="FoxGameMP_OS",
+                             game_status=1, game_status_known=True, connections=0, players=[])
+        await self.sup._poll(slot)
+        self.assertFalse(slot.holding_travel)
+        self.assertEqual(slot.os_empty_since, 0.0)
+
+    async def test_onslaught_abandoned_cancels_when_connection_returns(self):
+        old_grace = supervisor_mod.OS_EMPTY_RESET_SECONDS
+        supervisor_mod.OS_EMPTY_RESET_SECONDS = 0.08
+        self.addCleanup(setattr, supervisor_mod, "OS_EMPTY_RESET_SECONDS", old_grace)
+
+        slot = await self.sup.start(config_mod.ServerSpec(name="os", map="Centre", mode="OS"))
+        game = slot.game
+        game.next = Snapshot(map="FoxEntry", level="Centre", game="FoxGameMP_OS",
+                             game_status=3, game_status_known=True, match_has_begun=True,
+                             connections=0, players=[])
+        await self.sup._poll(slot)
+        self.assertGreater(slot.os_empty_since, 0.0)
+
+        # Client connects (still loading map so humans=[] but connections=1) before timeout.
+        game.next = Snapshot(map="FoxEntry", level="Centre", game="FoxGameMP_OS",
+                             game_status=3, game_status_known=True, match_has_begun=True,
+                             connections=1, players=[])
+        await self.sup._poll(slot)
+        self.assertEqual(slot.os_empty_since, 0.0)
+        self.assertEqual(game.round_ends, [])
 
     async def test_emit_failure_is_contained_in_the_poll(self):
         slot = await self.sup.start(self.spec())

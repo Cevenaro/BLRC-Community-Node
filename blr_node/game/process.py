@@ -60,6 +60,7 @@ class Snapshot:
     game: str = ""
     listening: bool = False
     match_over: bool = False
+    match_has_begun: bool = False
     elapsed: int = 0
     remaining: int = 0
     time_limit: int = 0
@@ -128,6 +129,14 @@ class BootCancelled(BootError):
     """`stop()` / `cancel()` arrived while the server was booting."""
 
 
+def _launch_args(args: str) -> str:
+    """Ensure headless BLR.exe gets `-Region=0` unless a Region= flag is already present."""
+    text = (args or "").strip()
+    if re.search(r"(?:^|\s)[-/]?region=", text, re.IGNORECASE):
+        return text
+    return f"{text} -Region=0".strip()
+
+
 class GameProcess:
     def __init__(self, exe: Path, port: int, url: str, args: str, tick_rate: int, layout_cache: Path,
                  login_host: str = ""):
@@ -173,7 +182,7 @@ class GameProcess:
 
     def _boot(self, end: float) -> None:
         self._cancel_point("launch")
-        self.proc = Process.launch_suspended(str(self.exe), self.args, str(self.exe.parent))
+        self.proc = Process.launch_suspended(str(self.exe), _launch_args(self.args), str(self.exe.parent))
         self.engine = Engine(self.proc, self._cancel.is_set)
         self._cancel_point("patching")
         self.engine.patch(self.login_host)
@@ -191,6 +200,7 @@ class GameProcess:
                 logging.getLogger("blr_node").warning(
                     f"PlayerReplicationInfo.{prop} not found in the layout: departed players' records "
                     f"(bIsInactive) and spectators (bOnlySpectator) cannot be told apart from live players")
+        os_cdo_cleared = self._clear_onslaught_tournament_default()
         self.engine.refresh_dlc(self.layout.names["RefreshDLC"])
         self._refresh_dlc_unlockables()
         self._check(end, "DLC")
@@ -209,6 +219,9 @@ class GameProcess:
         self.relisten()
         if not self.engine.net_driver():
             raise BootError("net driver missing after listen")
+        if not os_cdo_cleared:
+            self._clear_onslaught_tournament_default()
+        self._clear_world_tournament_mode()
         self._enter_entry_flow()
 
     def _refresh_dlc_unlockables(self) -> None:
@@ -265,17 +278,66 @@ class GameProcess:
         if time.time() > end:
             raise BootError(f"timed out during {step}")
 
-    def start_onslaught_wave(self) -> None:
-        """Dedicated Onslaught never leaves the ready lobby (`bForceTournamentMode`), so `StartBots` is never
-        reached and the wave does not spawn. `StartMatchTimer` is the call a spawned player would make; the OS
-        override of `StartBots` queues `SpawnNextWave` from there."""
-        if self.objects is None or self.engine is None or self.layout is None:
+    def _clear_bool(self, obj: int, cls: str, prop: str) -> bool:
+        if not obj or self.proc is None or self.layout is None:
+            return False
+        off = self.layout.off(cls, prop)
+        mask = self.layout.mask(cls, prop)
+        if off is None or not mask:
+            return False
+        cur = self.proc.u32(obj + off)
+        if cur & mask:
+            self.proc.write(obj + off, struct.pack("<I", cur & ~mask))
+            return True
+        return False
+
+    def _clear_onslaught_tournament_default(self) -> bool:
+        """Clear Default__FoxGameMP_OS.bForceTournamentMode so Onslaught uses the dedicated FoxEntry flow."""
+        if self.proc is None or self.objects is None or self.layout is None:
+            return False
+        if self.layout.off("FoxGame", "bForceTournamentMode") is None:
+            return False
+        try:
+            for o in self.objects.all():
+                if self.objects.name(o) == "Default__FoxGameMP_OS" and self.objects.class_name(o) == "FoxGameMP_OS":
+                    if self._clear_bool(o, "FoxGame", "bForceTournamentMode"):
+                        logging.getLogger("blr_node").info("cleared Default__FoxGameMP_OS.bForceTournamentMode")
+                    return True
+        except Exception as exc:
+            logging.getLogger("blr_node").warning(f"could not clear Default__FoxGameMP_OS.bForceTournamentMode: {exc}")
+        return False
+
+    def _clear_world_tournament_mode(self) -> None:
+        """Clear WorldInfo.bTournamentMode and Game.bForceTournamentMode on the live world."""
+        if self.proc is None or self.engine is None or self.layout is None:
             return
-        index = self.objects.names.find({"StartMatchTimer"}).get("StartMatchTimer")
+        try:
+            wi = self.engine.world_info()
+            if not wi:
+                return
+            self._clear_bool(wi, "WorldInfo", "bTournamentMode")
+            game_off = self.layout.off("WorldInfo", "Game")
+            game = self.proc.u32(wi + game_off) if game_off is not None else 0
+            if game:
+                self._clear_bool(game, "FoxGame", "bForceTournamentMode")
+        except Exception as exc:
+            logging.getLogger("blr_node").warning(f"could not clear world tournament mode: {exc}")
+
+    def ensure_onslaught_ready(self) -> bool:
+        """Fallback if FoxGameMP_OS ever lands on a streamed map stuck in gs=2 (FoxPreGameLobby):
+        clear WorldInfo.bTournamentMode / Game.bForceTournamentMode and invoke Game.StartMatch() + GRI.EndGameLobby()."""
+        if self.proc is None or self.engine is None or self.layout is None:
+            return False
+        self._clear_world_tournament_mode()
         game_off = self.layout.off("WorldInfo", "Game")
-        if not index or game_off is None:
-            raise RuntimeError("StartMatchTimer is not callable on this process")
-        self.engine.call_on_game(index, game_off)
+        gri_off = self.layout.off("WorldInfo", "GRI")
+        start_fn = self.layout.names.get("StartMatch")
+        end_lobby_fn = self.layout.names.get("EndGameLobby")
+        if game_off is None or gri_off is None or not start_fn or not end_lobby_fn:
+            return False
+        self.engine.call_on_game(start_fn, game_off)
+        self.engine.call_on_world_field(gri_off, end_lobby_fn)
+        return True
 
     def relisten(self) -> bool:
         """Listens whenever the loaded world has no net driver: at boot and after a real LoadMap (that drops the
@@ -598,6 +660,7 @@ class GameProcess:
         flag = lambda obj, cls, prop: bool(obj and lay.off(cls, prop) is not None
                                            and p.u32(obj + lay.off(cls, prop)) & lay.mask(cls, prop))
         s.match_over = flag(gri, "GameReplicationInfo", "bMatchIsOver") or flag(game, "FoxGame", "bGameEnded")
+        s.match_has_begun = flag(gri, "GameReplicationInfo", "bMatchHasBegun")
         s.elapsed = p.i32(gri + lay.off("GameReplicationInfo", "ElapsedTime"))
         s.remaining = p.i32(gri + lay.off("GameReplicationInfo", "RemainingTime"))
         s.time_limit = p.i32(gri + lay.off("GameReplicationInfo", "TimeLimit"))

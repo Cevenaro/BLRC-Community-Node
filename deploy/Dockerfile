@@ -3,7 +3,7 @@
 FROM tobix/pywine:3.13
 
 LABEL org.opencontainers.image.title="BLRC Community Node" \
-      org.opencontainers.image.version="v1.07" \
+      org.opencontainers.image.version="v1.09" \
       org.opencontainers.image.description="Blacklight: Retribution v1.40 Dedicated Server Node"
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -45,6 +45,7 @@ RUN if ls /opt/blr-node/deploy/wheels/*.whl >/dev/null 2>&1; then \
     && rm -rf /tmp/.X*-lock /tmp/.X11-unix /opt/blr-node/deploy/wheels
 
 COPY blr_node /opt/blr-node/blr_node
+COPY tests /opt/blr-node/tests
 COPY config.example.toml /opt/blr-node/config.example.toml
 
 RUN sed -i 's/\r$//' /opt/blr-node/deploy/*.sh \

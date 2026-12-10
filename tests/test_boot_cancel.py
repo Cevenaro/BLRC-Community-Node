@@ -104,10 +104,13 @@ def make_game(world: World) -> GameProcess:
 class GameProcessCancelTests(unittest.TestCase):
     def setUp(self):
         self.world = World()
+        self.launched_args: list[str] = []
         world = self.world
+        launched_args = self.launched_args
 
         def launch_suspended(exe, args, cwd):
             world.launched += 1
+            launched_args.append(args)
             world.step("launch")
             return FakeProc(world)
 
@@ -209,6 +212,32 @@ class GameProcessCancelTests(unittest.TestCase):
                 game.boot(timeout=5)
         self.assertEqual((self.world.procs[0].terminated, self.world.procs[0].closed), (1, 1))
         self.assertEqual(self.world.procs[0].resumed, 0)
+
+    def test_launch_args_ensures_region_zero(self):
+        norm = process_mod._launch_args
+        self.assertEqual(norm(""), "-Region=0")
+        self.assertEqual(norm("-unattended"), "-unattended -Region=0")
+        self.assertEqual(norm("?user=gameserver?password=shim -unattended"),
+                         "?user=gameserver?password=shim -unattended -Region=0")
+        self.assertEqual(norm("-unattended -Region=0"), "-unattended -Region=0")
+        self.assertEqual(norm("-unattended -region=2"), "-unattended -region=2")
+        self.assertEqual(norm("REGION=0 -unattended"), "REGION=0 -unattended")
+        self.assertEqual(norm("?user=gameserver?password=myregion=1 -unattended"),
+                         "?user=gameserver?password=myregion=1 -unattended -Region=0")
+
+    def test_boot_passes_region_zero_to_launch_suspended(self):
+        game = GameProcess(Path("BLR.exe"), 7777, "OffShore?Game=x", "-unattended", 30, Path("layout.json"))
+        with unittest.mock.patch.object(FakeEngine, "patch", side_effect=RuntimeError("stop after launch")):
+            with self.assertRaises(RuntimeError):
+                game.boot(timeout=5)
+        self.assertEqual(self.launched_args, ["-unattended -Region=0"])
+
+        self.launched_args.clear()
+        explicit = GameProcess(Path("BLR.exe"), 7777, "OffShore?Game=x", "-region=1 -unattended", 30, Path("layout.json"))
+        with unittest.mock.patch.object(FakeEngine, "patch", side_effect=RuntimeError("stop after launch")):
+            with self.assertRaises(RuntimeError):
+                explicit.boot(timeout=5)
+        self.assertEqual(self.launched_args, ["-region=1 -unattended"])
 
 
 class FakeGame:

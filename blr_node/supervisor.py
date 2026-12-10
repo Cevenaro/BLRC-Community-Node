@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from . import config as config_mod
+from . import crashlog
 from . import log
 from .catalog import find_map, find_mode, launch_options_key, launch_url, map_by_index, same_map, validate_rotation
 from .config import Config, ServerSpec
@@ -20,6 +21,8 @@ logger = log.get("Servers")
 Emit = Callable[[dict], Awaitable[None]]
 RESTART_DELAYS = (5, 10, 30, 60)
 STABLE_SECONDS = 300  # running this long resets the restart backoff
+CRASHLOG_PURGE_INTERVAL = 3600.0  # hourly sweep of FoxGame/Logs crash dumps and rotated backups
+OS_EMPTY_RESET_SECONDS = 10.0  # continuous empty time before resetting an abandoned Onslaught match
 # A FoxEntry intermission holds until two humans arrive, then counts 60s. That is the game waiting,
 # not a hung process. The watchdog still kills a server whose engine tick counter has stopped.
 
@@ -71,7 +74,7 @@ class Slot:
     failures: int = 0                         # polls failed in a row
     last_error: str = ""
     kill_reason: str = ""                     # set when the watchdog ended the process, read by the restart path
-    os_wave_map: str = ""                     # map whose Onslaught wave timer has already been started
+    os_empty_since: float = 0.0               # monotonic time since an active Onslaught map became empty
     # FoxEntry rotation. The game unloads streams and swaps GameInfo; the node only writes the next
     # map and class, and only advances this list once that map has actually streamed in.
     pending_map: str = ""
@@ -366,7 +369,40 @@ class Supervisor:
             raise ValueError("no free port in port_range")
         return port
 
+    async def _purge_crashlogs(self) -> None:
+        try:
+            deleted, reclaimed = await asyncio.to_thread(crashlog.purge_crash_files, self.cfg.blr_exe)
+        except Exception as ex:
+            logger.warning(f"crash log purge failed: {ex!r}")
+            return
+        if deleted or reclaimed:
+            logger.info(f"purged {deleted} crash/backup log file(s), reclaimed {crashlog.format_bytes(reclaimed)}")
+
+    async def _collect_crash_context(self, slot: Slot, since_ts: float | None, uptime: float) -> str:
+        summary, deleted, reclaimed = "", 0, 0
+        try:
+            summary, deleted, reclaimed = await asyncio.to_thread(
+                crashlog.collect_and_purge, self.cfg.blr_exe, since_ts=since_ts
+            )
+        except Exception as ex:
+            logger.warning(f"{slot.spec.name}: crash log collection failed: {ex!r}")
+        snap = slot.snapshot
+        last_map = snap.level or snap.map or slot.played_level or slot.spec.map or "-"
+        parts = [
+            f"map={last_map}",
+            f"mode={slot.spec.mode or '-'}",
+            f"gs={snap.game_status}",
+            f"uptime={int(max(0.0, uptime))}s",
+        ]
+        if summary:
+            parts.append(summary)
+        if deleted or reclaimed:
+            parts.append(f"purged={deleted} ({crashlog.format_bytes(reclaimed)})")
+        return " ".join(parts)
+
     async def run(self) -> None:
+        await self._purge_crashlogs()
+        last_purge = time.monotonic()
         for spec in self.cfg.servers:
             try:
                 await self.start(spec, wait=False)
@@ -374,6 +410,9 @@ class Supervisor:
                 logger.error(f"{spec.name}: {ex}")
         while not self._stopping:
             await asyncio.sleep(self.cfg.poll)
+            if time.monotonic() - last_purge >= CRASHLOG_PURGE_INTERVAL:
+                last_purge = time.monotonic()
+                await self._purge_crashlogs()
             for slot in list(self.slots.values()):
                 try:
                     self._supervise(slot)
@@ -503,13 +542,15 @@ class Supervisor:
                 slot.last_flow, slot.last_steer = (), ""
                 slot.countdown_since, slot.transition_warned, slot.last_transition = 0.0, False, ""
                 slot.intermission_until, slot.holding_travel = 0.0, False
+                slot.os_empty_since = 0.0
                 logger.info(f"{spec.name}: running (pid {game.pid}) after {time.time() - started:.0f}s")
                 await self.emit({"type": "server_started", "server": slot.describe()})
                 return
             except BootCancelled:
                 return   # stop() is waiting for this task and terminates whatever is left
             except Exception as ex:
-                logger.error(f"{spec.name}: boot failed: {ex}")
+                ctx = await self._collect_crash_context(slot, since_ts=started, uptime=time.time() - started)
+                logger.error(f"{spec.name}: boot failed: {ex} [{ctx}]")
                 try:
                     await asyncio.to_thread(game.stop)
                 except Exception as stop_error:   # still alive and holding its port: say so, do not die silently
@@ -599,8 +640,13 @@ class Supervisor:
         if not game.alive():
             code = game.exit_code()
             killed, slot.kill_reason = slot.kill_reason, ""
-            logger.error(f"{slot.spec.name}: BLR.exe " + (f"was killed by the watchdog ({killed})" if killed
-                                                          else f"exited (code {code})"))
+            uptime = (time.time() - slot.booted) if slot.booted else 0.0
+            ctx = await self._collect_crash_context(slot, since_ts=slot.booted or None, uptime=uptime)
+            logger.error(
+                f"{slot.spec.name}: BLR.exe "
+                + (f"was killed by the watchdog ({killed})" if killed else f"exited (code {code})")
+                + f" [{ctx}]"
+            )
             await self._end_match(slot, aborted=True)
             await self.emit({"type": "server_stopped", "key": slot.key,
                              "reason": f"hung ({killed})" if killed else f"crashed (code {code})"})
@@ -616,13 +662,9 @@ class Supervisor:
                 if await asyncio.to_thread(game.relisten):
                     logger.info(f"{slot.spec.name}: map changed, listening again on udp {slot.port}")
                 snap = await asyncio.to_thread(game.snapshot)
-                play_map = snap.level or snap.map
-                if snap.match_over or snap.game_status == 4:
-                    slot.os_wave_map = ""
-                elif snap.game == "FoxGameMP_OS" and snap.humans and slot.os_wave_map != play_map:
-                    await asyncio.to_thread(game.start_onslaught_wave)
-                    slot.os_wave_map = play_map
-                    logger.info(f"{slot.spec.name}: Onslaught wave started on {play_map}")
+                if snap.game == "FoxGameMP_OS" and snap.level and snap.game_status == 2 and not snap.match_over:
+                    if await asyncio.to_thread(game.ensure_onslaught_ready):
+                        logger.info(f"{slot.spec.name}: Onslaught gs=2 fallback triggered on {snap.level}")
         except Exception as ex:
             logger.warning(f"{slot.spec.name}: poll failed: {ex!r}")
             self._failed(slot, repr(ex))
@@ -697,6 +739,42 @@ class Supervisor:
         elif slot.state == "running" and not slot.match_id and not slot.match_requested:
             slot.match_requested = True
             await self.emit({"type": "match_start", "key": slot.key, "instance": slot.instance, "epoch": slot.epoch})
+        if slot.holding_travel and (snap.game_status in (1, 4) or not snap.level):
+            slot.holding_travel = False
+        os_abandoned = (
+            snap.game == "FoxGameMP_OS"
+            and bool(snap.level)
+            and snap.game_status in (2, 3)
+            and not snap.match_over
+            and not snap.occupied
+            and not snap.humans
+            and (bool(slot.players) or snap.match_has_begun)
+        )
+        if os_abandoned and not slot.holding_travel:
+            mono = time.monotonic()
+            if slot.os_empty_since <= 0.0:
+                slot.os_empty_since = mono
+            elif mono - slot.os_empty_since >= OS_EMPTY_RESET_SECONDS:
+                logger.info(
+                    f"{slot.spec.name}: Onslaught on {snap.level} abandoned for "
+                    f"{mono - slot.os_empty_since:.0f}s; resetting to FoxEntry intermission"
+                )
+                await self._end_match(slot, aborted=True)
+                try:
+                    async with slot.lock:
+                        ok = await asyncio.to_thread(game.end_round_to_intermission)
+                except Exception as ex:
+                    logger.warning(f"{slot.spec.name}: abandoned Onslaught reset failed: {ex!r}")
+                    ok = False
+                if ok:
+                    slot.holding_travel = True
+                    slot.steered_round = False
+                    slot.last_steer = ""
+                    slot.os_empty_since = 0.0
+                else:
+                    slot.os_empty_since = mono
+        else:
+            slot.os_empty_since = 0.0
 
     @staticmethod
     def _new_round(previous: Snapshot, snap: Snapshot) -> bool:

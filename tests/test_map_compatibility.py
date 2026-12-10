@@ -52,6 +52,8 @@ class MapCompatibilityTests(unittest.TestCase):
             maps = preset["maps"]
             modes = preset.get("modes") or [preset["mode"]]
             validate_rotation(maps, modes)
+        onslaught = next(p for p in ROTATION_PRESETS if p["id"] == "onslaught")
+        self.assertEqual(onslaught.get("min_players"), 1)
 
     def test_validate_rotation_rejects_incompatible_combinations(self):
         with self.assertRaises(ValueError):

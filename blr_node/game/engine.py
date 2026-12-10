@@ -32,6 +32,11 @@ PATCHES = [
     (0xBE73B8, "7417", "9090", "QueryBasicProfile: only own profile unless GIsServer; the server asks for its players'"),
     (0xB7FEA8, "e863c00400", "e82397f8ff", "TcpNetDriver::InitListen: stubbed base call -> base InitConnect "
                                            "(loads NetConnectionClass, sets Notify)"),
+    (0xC54961, "5368800000006a025353680000004068c8374901c705c43749",
+     "c705c4374901010000008bac241c02000083cfffe9a8000000",
+     "CreateMiniDump: skip .dmp/_FULL.dmp writes, keep .txt stack unwind"),
+    (0xC54AE0, "7442", "eb42", "CreateMiniDump: never launch BLRCrashReporter.exe on headless nodes"),
+    (0xBF8EE7, "0fb606", "31c090", "OnlineSubsystemPW::Init: force Region 0 (USWest) so BuildRegionTable uses patched hosts"),
 ]
 
 # US West service host names the client logs in to (UTF-16 VA, room in characters); same table as the launcher's.

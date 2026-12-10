@@ -22,8 +22,10 @@ PROPERTIES = [
     # Dedicated ProcessServerTravel leaves this alone, so the map never actually changes and the client
     # is told to travel into a server that is still on the finished match.
     ("WorldInfo", "NextSwitchCountdown", False),
+    ("WorldInfo", "bTournamentMode", False),
     ("GameInfo", "AccessControl", True), ("GameInfo", "MaxPlayers", True), ("GameInfo", "OnlineSub", True),
     ("FoxGame", "bGameEnded", False),
+    ("FoxGame", "bForceTournamentMode", False),
     ("GameReplicationInfo", "PRIArray", True), ("GameReplicationInfo", "bMatchIsOver", True),
     ("GameReplicationInfo", "Winner", True), ("GameReplicationInfo", "ElapsedTime", True),
     ("GameReplicationInfo", "RemainingTime", True), ("GameReplicationInfo", "TimeLimit", True),
@@ -76,7 +78,15 @@ PROPERTIES = [
     ("FoxIntermission", "bMatchCountdownStarted", False),
     ("Actor", "bNetDirty", False),
 ]
-FUNCTIONS = ["RefreshDLC", "KickPlayer", "ReadBasicProfileForPlayer", "ProcessServerTravel", "DelayedBeginRoundEnd"]
+FUNCTIONS = [
+    "RefreshDLC",
+    "KickPlayer",
+    "ReadBasicProfileForPlayer",
+    "ProcessServerTravel",
+    "DelayedBeginRoundEnd",
+    "StartMatch",
+    "EndGameLobby",
+]
 
 
 class Names:
