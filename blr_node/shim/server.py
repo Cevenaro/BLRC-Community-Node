@@ -5,7 +5,7 @@ Each game-server BLR.exe logs in to the Main Server as a client (hosts `*.blwest
 Server (11 Nov), that is all it sends:
 
     Auth :9000   Hello, Heartbeat, Login (reply T:type:status:userId:online:name)
-    Item :9001   Hello, Heartbeat, Login, QueryBasicProfile <userId>, QueryInventory <userId>:T
+    Item :9001   Hello, Heartbeat, Login, QueryBasicProfile <userId>, QueryInventory <userId>:T, ConsumeItem <userId>:T|F:...
     Super:9002   Hello, Heartbeat, Login
 
 With `data_source = "shim"` the node answers those on 127.0.0.1 itself. Logins are accepted locally (the node is the
@@ -181,5 +181,15 @@ class Shim:
                 writer.write(encode(kind, ticket.profile))
             else:
                 writer.write(encode(kind, ticket.inventory))
+            return
+        if role == "item" and kind == MessageType.ConsumeItem:
+            fields = message.fields
+            user_id = int(fields[0]) if fields and fields[0].isdigit() else 0
+            if user_id > 0:
+                logger.info(f"item: ConsumeItem user {user_id} ({max(0, len(fields) - 2)} item(s)) -> T:{user_id}")
+                writer.write(encode(kind, f"T:{user_id}"))
+            else:
+                logger.warning(f"item: ConsumeItem with invalid user id ({len(message.body)} bytes), refusing")
+                writer.write(encode(kind, f"F:{user_id}"))
             return
         logger.warning(f"{role}: unhandled message {kind} ({len(message.body)} bytes), ignored")

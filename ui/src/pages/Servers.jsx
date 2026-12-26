@@ -8,6 +8,8 @@ import {
   Banner, Button, Card, Field, Input, Modal, PageHeader, Pill, Spinner, StatePill, Table, fmtBytes, fmtDuration,
 } from '../components/ui';
 import RotationBuilder, { normalizeRotationSpec } from '../components/RotationBuilder';
+import { BotFields, BotHint, BotStatus, difficultyOnly, validBotSettings } from '../components/BotSettings';
+import MutatorSettings, { LobbyColumns, MutatorBadges, RawLobbyJson } from '../components/MutatorSettings';
 
 const BLANK_SERVER = {
   name: '',
@@ -27,6 +29,9 @@ const BLANK_SERVER = {
   max_level: 0,
   password: '',
   port: 0,
+  mutators: {},
+  match_mutators: [],
+  shuffle: false,
 };
 
 function prepared(form, catalog) {
@@ -99,13 +104,16 @@ function FlowBadge({ row }) {
   );
 }
 
-function ServerEditor({ live, creating, onClose, onSaved }) {
+function ServerEditor({ live, activeDifficulty, creating, onClose, onSaved }) {
   const [catalog, setCatalog] = useState(null);
   const [all, setAll] = useState(null);
   const [maxServers, setMaxServers] = useState(16);
   const [form, setForm] = useState(null);
+  const [initial, setInitial] = useState(null);
+  const savedDifficulty = initial?.bot_difficulty;
   const [busy, setBusy] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
+  const [jsonDraft, setJsonDraft] = useState(false);
   const [msg, setMsg] = useState(null);
 
   useEffect(() => {
@@ -115,7 +123,7 @@ function ServerEditor({ live, creating, onClose, onSaved }) {
       setAll(servers);
       if (r.max_servers) setMaxServers(r.max_servers);
       if (creating) {
-        setForm({ ...BLANK_SERVER, name: `Server ${servers.length + 1}` });
+        setForm({ ...BLANK_SERVER, name: `Server ${servers.length + 1}`, bot_difficulty: 'hard' });
         return;
       }
       const found = servers.find((s) => s.name === live.name || (s.port && s.port === live.port));
@@ -127,19 +135,22 @@ function ServerEditor({ live, creating, onClose, onSaved }) {
         maps: live.maps?.length ? live.maps : [live.map || 'HeloDeck'],
         modes: live.modes?.length ? live.modes : [live.mode || 'TDM'],
         max_players: live.max_players || 16,
-        bots: live.bots || 0,
         min_players: live.min_players || 0,
         playlist: live.playlist || '',
         port: live.port || 0,
       };
-      setForm({
+      const original = {
         ...BLANK_SERVER,
         ...seed,
+        bots: found?.bots ?? live.configured_bots ?? '',
+        bot_difficulty: found?.bot_difficulty ?? live.bot_difficulty ?? undefined,
         maps: seed.maps?.length ? seed.maps : [seed.map || 'HeloDeck'],
         modes: seed.modes?.length ? seed.modes : [seed.mode || 'TDM'],
         repeat_maps: seed.repeat_maps !== false,
         repeat_modes: seed.repeat_modes !== false,
-      });
+      };
+      setInitial(original);
+      setForm(original);
     }).catch((e) => setMsg({ tone: 'red', text: errMsg(e) }));
   }, [live, creating]);
 
@@ -154,7 +165,13 @@ function ServerEditor({ live, creating, onClose, onSaved }) {
     setBusy(true);
     setMsg(null);
     let servers;
-    if (creating) {
+    const presetOnly = !creating && difficultyOnly(form, initial);
+    if (presetOnly) {
+      // Keep the roster, but never replay a stale rotation or launch options from another lobby.
+      servers = all.map(({ name }) => name === form.name
+        ? { name, bot_difficulty: form.bot_difficulty }
+        : { name });
+    } else if (creating) {
       servers = [...(all || []), next];
     } else {
       const idx = (all || []).findIndex((s) => s.name === live.name || (s.port && s.port === live.port));
@@ -163,7 +180,7 @@ function ServerEditor({ live, creating, onClose, onSaved }) {
         : [...(all || []), next];
     }
     try {
-      const res = await api.put('/rotation', { servers });
+      const res = await api.put('/rotation', presetOnly ? { servers, existing_only: true } : { servers });
       const restarted = res.restarted || [];
       const started = res.started || [];
       const updated = res.updated || [];
@@ -172,6 +189,8 @@ function ServerEditor({ live, creating, onClose, onSaved }) {
         text = `Started ${next.name} in persistent FoxEntry.`;
       } else if (restarted.includes(next.name)) {
         text = `Saved — restarting ${next.name} because launch URL options changed.`;
+      } else if (!creating && savedDifficulty !== next.bot_difficulty) {
+        text = 'Saved — bot difficulty changes take effect next match.';
       } else if (updated.includes(next.name)) {
         text = `Applied live to ${next.name} in FoxEntry (no restart needed).`;
       }
@@ -208,7 +227,7 @@ function ServerEditor({ live, creating, onClose, onSaved }) {
   return (
     <Modal
       open
-      wide
+      full
       title={creating ? 'Add persistent game server' : `Customise ${live.name}`}
       onClose={onClose}
       footer={(
@@ -230,7 +249,7 @@ function ServerEditor({ live, creating, onClose, onSaved }) {
           </div>
           <div className="flex gap-2">
             <Button onClick={onClose}>Close</Button>
-            <Button variant="primary" busy={busy} disabled={!form} onClick={save}>
+            <Button variant="primary" busy={busy} disabled={!form || jsonDraft || !validBotSettings(form)} onClick={save}>
               {creating ? 'Create & start' : 'Apply'}
             </Button>
           </div>
@@ -244,9 +263,12 @@ function ServerEditor({ live, creating, onClose, onSaved }) {
         </Banner>
       )}
       {!form || !catalog ? <Spinner /> : (
-        <div className="space-y-3.5">
+        <LobbyColumns
+          json={<RawLobbyJson form={form} onChange={setForm} onDraft={setJsonDraft} hidden={['upcoming']} />}
+          mutators={<MutatorSettings panel value={form.mutators} onChange={(v) => set('mutators', v)} />}
+        >
           <p className="text-xs text-slate-400">
-            Servers boot persistent <b>FoxEntry</b> and stream maps without disconnecting players. Editing maps, gametypes, loop, or min players applies <b>live</b>; changing max agents, bots, score/time limits, password, or engine playlist restarts that slot.
+            Servers boot persistent <b>FoxEntry</b> and stream maps without disconnecting players. Editing maps, gametypes, loop, or min players applies <b>live</b>; changing max agents, bot count, score/time limits, password, or engine playlist restarts that slot.
           </p>
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="Title (Main Server adds [OFFICIAL] / [COMMUNITY])">
@@ -275,9 +297,7 @@ function ServerEditor({ live, creating, onClose, onSaved }) {
             <Field label="Max agents">
               <Input type="number" min={1} max={32} value={form.max_players || 16} onChange={(e) => set('max_players', Number(e.target.value))} />
             </Field>
-            <Field label="Bots">
-              <Input type="number" min={0} max={31} value={form.bots || 0} onChange={(e) => set('bots', Number(e.target.value))} />
-            </Field>
+            <BotFields form={form} set={set} />
             <Field
               label="Time limit (min)"
               hint={activeModeObj ? `0 = default (${activeModeObj.default_time_limit || 0}m)` : '0 = mode default'}
@@ -297,7 +317,9 @@ function ServerEditor({ live, creating, onClose, onSaved }) {
               <Input type="number" min={0} value={form.max_level || 0} onChange={(e) => set('max_level', Number(e.target.value))} />
             </Field>
           </div>
-        </div>
+          {!creating && savedDifficulty !== undefined && <BotStatus saved={savedDifficulty} active={activeDifficulty} />}
+          {form.bot_difficulty !== undefined && <BotHint />}
+        </LobbyColumns>
       )}
     </Modal>
   );
@@ -423,6 +445,7 @@ export default function Servers() {
                     {r.playlist ? <span>· playlist {r.playlist}</span> : <span>· {r.maps?.length || 1} map(s)</span>}
                     {r.min_players ? <span>· min {r.min_players}p</span> : null}
                   </div>
+                  <MutatorBadges active={r.mutators_active} />
                 </div>
               ),
             },
@@ -451,6 +474,7 @@ export default function Servers() {
                     {r.players ?? 0} / {r.max_players ?? '-'}
                     {r.bots ? <span className="text-xs text-slate-500"> · {r.bots} bots</span> : null}
                   </div>
+                  <BotStatus saved={r.bot_difficulty} active={r.active_bot_difficulty} />
                   {(r.player_list || []).map((p) => (
                     <div key={p.player_id} className="flex items-center gap-1.5 text-xs text-slate-300">
                       <span className="truncate max-w-[9rem]" title={`User ${p.user_id} · Team ${p.team}`}>
@@ -538,6 +562,7 @@ export default function Servers() {
       {(editing || creating) && (
         <ServerEditor
           live={editing}
+          activeDifficulty={rows.find((r) => r.key === editing?.key)?.active_bot_difficulty}
           creating={creating}
           onClose={() => { setEditing(null); setCreating(false); }}
           onSaved={(banner) => {

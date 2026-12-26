@@ -26,6 +26,7 @@ PLACEHOLDER_FILES = {".gitkeep", "readme.txt"}
 EXCLUDE = [
     ".patch/*",
     "foxgame/dlc/pcconsole/.staging-*/*", "foxgame/dlc/pcconsole/.backup-*/*",
+    "foxgame/dlc/pcconsole/.pack-*.part",
     "foxgame/logs/*", "foxgame/movies/*", "foxgame/moviescreens/*", "foxgame/splash/*", "foxgame/userscreens/*",
     "foxgame/dlc_duplicates_backup/*", "foxgame/logitech/*",
     "binaries/win32/locales/*", "binaries/win32/pb/*", "binaries/win32/soundbackends/*",

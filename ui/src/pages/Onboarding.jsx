@@ -43,7 +43,11 @@ export default function Onboarding() {
 
   return (
     <>
-      <PageHeader icon={Link2} title="Onboarding" subtitle="Pair this community node with Main Server so its game servers appear in the public server browser." />
+      <PageHeader
+        icon={Link2}
+        title="Onboarding"
+        subtitle="Pair this community node with Main Server so its game servers appear in the public server browser."
+      />
       {error && <Banner tone="amber">{error}</Banner>}
       {msg && <Banner tone={msg.tone}>{msg.text}</Banner>}
       {info.state === 'approved' && (

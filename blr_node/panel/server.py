@@ -328,18 +328,42 @@ class Panel:
         from ..catalog import catalog_payload
         return catalog_payload()
 
+    def _turn_status(self) -> dict:
+        turn = getattr(self.link, "turn", None)
+        if turn is not None and hasattr(turn, "describe"):
+            return turn.describe()
+        return {"enabled": bool(self.cfg.turn_enabled), "running": False,
+                "port": int(self.cfg.turn_port), "relay_begin": self.cfg.turn_relay_begin,
+                "relay_end": self.cfg.turn_relay_end, "public_host": self.cfg.public_host or "",
+                "error": ""}
+
+    async def _apply_turn(self, enabled: bool) -> None:
+        config_mod.save_turn(self.cfg, enabled)
+        turn = getattr(self.link, "turn", None)
+        if turn is None:
+            return
+        if enabled:
+            await turn.start()
+        else:
+            await turn.stop()
+        advertise = getattr(self.link, "advertise_turn", None)
+        if advertise is not None:
+            await advertise()
+
     def _settings(self) -> dict:
         enabled = self.cfg.remote_control_enabled()
         low, high = self.cfg.port_range
         return {"name": self.cfg.name, "region": self.cfg.region or "",
                 "public_host": self.cfg.public_host or "",
                 "main_server": self.cfg.main_server or DEFAULT_MAIN,
+                "identity_error": getattr(getattr(self.link, "identity", None), "error", ""),
                 "max_servers": self.cfg.max_servers,
                 "boot_concurrency": self.cfg.boot_concurrency,
                 "port_start": low, "port_end": high,
                 "tier": getattr(self.cfg, "tier", "community"),
                 "remote_control": enabled,
-                "disable_remote_control": not enabled}
+                "disable_remote_control": not enabled,
+                "turn": self._turn_status()}
 
     async def _save_settings(self, req: dict) -> dict:
         body = self._json(req)
@@ -351,6 +375,7 @@ class Panel:
                 port_range = (low, high)
             elif isinstance(body.get("port_range"), list) and len(body["port_range"]) == 2:
                 port_range = (int(body["port_range"][0]), int(body["port_range"][1]))
+            before = {k: getattr(self.cfg, k) for k in ("name", "region", "public_host")}
             config_mod.save_node_settings(
                 self.cfg,
                 name=str(body["name"]) if "name" in body else None,
@@ -368,6 +393,9 @@ class Panel:
                     if ws_cur is not None:
                         with contextlib.suppress(Exception):
                             await ws_cur.close()
+            edited = [k for k in ("name", "region", "public_host") if k in body and getattr(self.cfg, k) != before[k]]
+            if edited and hasattr(self.link, "send_identity"):
+                await self.link.send_identity(*edited)
             if self.supervisor is not None and "boot_concurrency" in body:
                 self.supervisor.update_boot_concurrency(self.cfg.boot_concurrency)
         except (TypeError, ValueError) as ex:
@@ -376,6 +404,8 @@ class Panel:
             config_mod.save_remote_control_enabled(self.cfg, bool(body.get("remote_control")))
         elif "disable_remote_control" in body:
             config_mod.save_remote_control(self.cfg, bool(body.get("disable_remote_control")))
+        if "turn_enabled" in body:
+            await self._apply_turn(bool(body.get("turn_enabled")))
         ws = getattr(self.link, "_ws", None)
         if ws is not None and self.supervisor is not None:
             with contextlib.suppress(Exception):
@@ -469,6 +499,15 @@ class Panel:
         servers = data.get("servers")
         if not isinstance(servers, list):
             raise HttpError(400, "servers must be a list")
+        if data.get("existing_only"):
+            # A sparse preset save is not a request to recreate, remove, or reorder slots.
+            names = [s.name for s in self.supervisor.cfg.servers]
+            live = {s.spec.name for s in self.supervisor.slots.values() if s.spec.persistent and not s.stopping}
+            if (not all(isinstance(row, dict) for row in servers)
+                    or [row.get("name") for row in servers] != names
+                    or set(names) != live
+                    or not any("bot_difficulty" in row for row in servers)):
+                raise HttpError(409, "The server list changed. Reopen the editor and try again.")
         try:
             return await self.supervisor.set_servers(servers)
         except ValueError as ex:

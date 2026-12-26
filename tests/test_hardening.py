@@ -12,10 +12,30 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from blr_node import fsutil  # noqa: E402
+from blr_node import config as config_mod, fsutil  # noqa: E402
 from blr_node.link import Link, SERIAL_ORDERS  # noqa: E402
-from blr_node.shim import Tickets  # noqa: E402
-from tests.test_link import StubSupervisor, make_cfg  # noqa: E402
+from blr_node.shim import Shim, Tickets  # noqa: E402
+from blr_node.shim.wire import Message, MessageType, decode_all, encode  # noqa: E402
+try:
+    from tests.test_link import StubSupervisor, make_cfg  # noqa: E402
+except ModuleNotFoundError:
+    class StubSupervisor:  # type: ignore[no-redef]
+        def __init__(self):
+            self.relogins = 0
+
+        def describe(self):
+            return []
+
+        def node_stats(self):
+            return {"rss": 0}
+
+        async def relogin_game_servers(self):
+            self.relogins += 1
+
+    def make_cfg(tmp: Path, port: int):  # type: ignore[no-redef]
+        cfg = config_mod.Config(path=tmp / "config.toml", data_dir=tmp / "data")
+        cfg.main_server, cfg.token, cfg.heartbeat, cfg.name = f"ws://127.0.0.1:{port}/node", "t", 1, "t"
+        return cfg
 
 
 def _tickets(ttl=0.05):
@@ -117,7 +137,8 @@ class SerialOrders(unittest.IsolatedAsyncioTestCase):
 
     def test_reads_and_kicks_are_not_serialized(self):
         self.assertEqual(SERIAL_ORDERS, {"configure_server", "reset_match", "restart_server", "set_servers",
-                                         "dlc_apply", "dlc_remove"})
+                                         "dlc_chunk", "dlc_apply", "dlc_remove",
+                                         "turn_grant"})
 
 
 class Files(unittest.TestCase):
@@ -187,6 +208,33 @@ class AtomicWriteConcurrent(unittest.TestCase):
                 t.join()
             self.assertEqual(errors, [])
             self.assertEqual([p.name for p in Path(d).iterdir()], ["layout.json"])
+
+
+class ShimConsumeItemTests(unittest.IsolatedAsyncioTestCase):
+    async def test_consume_item_replies_ok_for_valid_user_and_fail_for_invalid(self):
+        class FakeWriter:
+            def __init__(self) -> None:
+                self.buf = bytearray()
+
+            def write(self, data: bytes) -> None:
+                self.buf += data
+
+        tickets, _ = _tickets()
+        shim = Shim(tickets)
+
+        writer = FakeWriter()
+        await shim._dispatch("item", Message(MessageType.ConsumeItem, b"1005:T:30001,1:30002,1"), writer)
+        replies = decode_all(writer.buf)
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0].type, MessageType.ConsumeItem)
+        self.assertEqual(replies[0].raw, b"T:1005")
+
+        bad_writer = FakeWriter()
+        await shim._dispatch("item", Message(MessageType.ConsumeItem, b"bad:T:30001,1"), bad_writer)
+        bad_replies = decode_all(bad_writer.buf)
+        self.assertEqual(len(bad_replies), 1)
+        self.assertEqual(bad_replies[0].type, MessageType.ConsumeItem)
+        self.assertEqual(bad_replies[0].raw, b"F:0")
 
 
 if __name__ == "__main__":

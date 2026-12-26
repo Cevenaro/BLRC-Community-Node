@@ -24,6 +24,7 @@ class MessageType:
     QueryInventory = 6
     Heartbeat = 43
     QueryBasicProfile = 96
+    ConsumeItem = 141
 
 
 def _mx(y: int, z: int, s: int, p: int, e: int) -> int:

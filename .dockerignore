@@ -9,7 +9,6 @@ node-data
 data
 logs
 builds
-tests
 ui/node_modules
 ui/src
 SHA256SUMS

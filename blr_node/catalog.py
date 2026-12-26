@@ -13,6 +13,8 @@ from math import gcd
 STANDARD_PVP_MODES: tuple[str, ...] = ("DM", "TDM", "CTDM", "KC", "CP", "TKOTH", "CTF", "SND", "LTS", "LMS")
 NETWAR_PVP_MODES: tuple[str, ...] = (*STANDARD_PVP_MODES, "EOTS")
 NO_SND_PVP_MODES: tuple[str, ...] = ("DM", "TDM", "CTDM", "KC", "CP", "TKOTH", "CTF", "LTS", "LMS")
+NO_KOTH_PVP_MODES: tuple[str, ...] = ("DM", "TDM", "CTDM", "KC", "CP", "CTF", "SND", "LTS", "LMS")
+OBJECTIVE_LIGHT_PVP_MODES: tuple[str, ...] = ("DM", "TDM", "CTDM", "KC", "CP", "TKOTH", "LTS", "LMS")
 
 
 @dataclass(frozen=True)
@@ -22,7 +24,7 @@ class MapInfo:
     package: str  # FoxDataProvider_MapInfo.MapName: the level package the server loads
     name: str
     supported_modes: tuple[str, ...] = STANDARD_PVP_MODES
-    category: str = "core"  # core, competitive, siege, coop, variant
+    category: str = "core"  # core, competitive, siege, coop, variant, ported
     filtered: bool = False  # True if listed in PCConsole-FoxGame.ini FilteredMapProviders
     note: str = ""
 
@@ -66,6 +68,13 @@ MAPS = [MapInfo(*m) for m in (
     (21, "Piledriver_Dest", "Piledriver1_Dest", "Piledriver Destroyed", STANDARD_PVP_MODES, "variant", True, "Destroyed visual variant"),
     (22, "Dropzone", "Dropzone2", "Dropzone", STANDARD_PVP_MODES, "core", False, ""),
     (23, "Slumlord", "Slumlord", "Slumlord", STANDARD_PVP_MODES, "core", False, ""),
+    (24, "Outpost", "Outpost", "Outpost", NO_KOTH_PVP_MODES, "ported", False, "Ported from 3.02. No King of the Hill sublevel."),
+    (25, "Convoy", "Convoy", "Convoy", STANDARD_PVP_MODES, "ported", False, "Ported from 3.02"),
+    (26, "Rig", "Rig", "Rig", NO_SND_PVP_MODES, "ported", False, "Ported from 3.02. No Search & Destroy sublevel."),
+    (27, "Crashsite", "Crashsite", "Crashsite", OBJECTIVE_LIGHT_PVP_MODES, "ported", False, "Ported from 3.02. No CTF or Search & Destroy sublevel."),
+    (28, "DeathMetal", "DeathMetal", "DeathMetal", ("OS",), "coop", False, "Ported from 3.02. Onslaught co-op."),
+    (29, "Lockdown", "Lockdown", "Lockdown", ("OS",), "coop", False, "Ported from 3.02. Onslaught co-op."),
+    (30, "Terminus", "Terminus", "Terminus", ("OS",), "coop", False, "Ported from 3.02. Onslaught co-op."),
 )]
 
 MODES = [GameMode(*m) for m in (

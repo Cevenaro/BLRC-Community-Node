@@ -14,7 +14,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..catalog import MODES, find_map
+from .career import harvest_pri_career, harvest_weapon_kills, weapon_career_suffix
+from .combat import Combatant
+from .balance_cdo import (
+    BalanceCdoEntry,
+    apply_balance_cdo_entries,
+    balance_cdo_path_for_exe,
+    parse_balance_cdo_file,
+)
 from .engine import Engine, JOB_DATA, NETDRIVER_MASTERMAP
+from .mutators import MutatorRuntime
 from .uobject import Layout, Objects
 from .win32 import Process
 
@@ -52,6 +61,7 @@ class PlayerState:
     bonus_gp: int = 0  # FoxPRI.BonusGP (personal/team boost GP)
     suicides: int = 0  # FoxPRI.Suicides
     on_winning_team: bool = False  # FoxPRI.bOnWinningTeam
+    career: dict = field(default_factory=dict)  # career-page counters harvested from PRI stats groups
 
 
 @dataclass
@@ -139,10 +149,16 @@ def _launch_args(args: str) -> str:
 
 class GameProcess:
     def __init__(self, exe: Path, port: int, url: str, args: str, tick_rate: int, layout_cache: Path,
-                 login_host: str = ""):
+                 login_host: str = "", bot_difficulty: str | None = None):
         self.exe, self.port, self.url, self.args = exe, port, url, args
         self.tick_rate, self.layout_cache = tick_rate, layout_cache
         self.login_host = login_host  # service host written into the process (no hosts-file entry needed)
+        self._bot_difficulty = bot_difficulty
+        self._combat_deaths: dict[int, int] = {}
+        self.active_bot_difficulty = "stock"
+        self._bots = None
+        self._bot_settings_time = 0.0
+        self._bot_trace = False
         self.proc: Process | None = None
         self.engine: Engine | None = None
         # Held by boot() for its whole run and by stop(); `_cancel` is the cooperative stop request (see boot()).
@@ -154,6 +170,11 @@ class GameProcess:
         self._providers: dict[str, int] = {}
         self._provider_warned = False
         self._entry_flow_done = False
+        self._balance_cdo_entries: list[BalanceCdoEntry] = []
+        self._applied_balance_cdos: dict[tuple[str, str], int] = {}
+        self._invalid_balance_cdos: set[tuple[str, str]] = set()
+        self._last_balance_level = ""
+        self._mutators: MutatorRuntime | None = None
 
     @property
     def pid(self) -> int:
@@ -187,7 +208,10 @@ class GameProcess:
         self._cancel_point("patching")
         self.engine.patch(self.login_host)
         self._cancel_point("hook")
-        self.engine.install_hook(self.tick_rate)
+        if self._bot_difficulty is None:
+            self.engine.install_hook(self.tick_rate)
+        else:
+            self.engine.install_hook(self.tick_rate, bots=True)
         self._cancel_point("resume")
         self.proc.resume()
         while not (self.engine.gengine() and self.engine.ticks() >= 30):
@@ -201,8 +225,12 @@ class GameProcess:
                     f"PlayerReplicationInfo.{prop} not found in the layout: departed players' records "
                     f"(bIsInactive) and spectators (bOnlySpectator) cannot be told apart from live players")
         os_cdo_cleared = self._clear_onslaught_tournament_default()
+        does_have_players_patched = self._patch_does_game_have_players()
+        landing_patched = self._patch_bot_landing()
         self.engine.refresh_dlc(self.layout.names["RefreshDLC"])
         self._refresh_dlc_unlockables()
+        self._load_balance_cdo_entries()
+        self._apply_balance_cdo_overrides()
         self._check(end, "DLC")
         if not self.engine.mark_dedicated():
             logging.getLogger("blr_node").warning("no WorldInfo yet: the map will open before NetMode is dedicated")
@@ -221,8 +249,67 @@ class GameProcess:
             raise BootError("net driver missing after listen")
         if not os_cdo_cleared:
             self._clear_onslaught_tournament_default()
+        if not does_have_players_patched:
+            self._patch_does_game_have_players()
+        if not landing_patched and not self._patch_bot_landing():
+            logging.getLogger("blr_node").warning("the hitbox of depot assault bots stays where they dropped from")
         self._clear_world_tournament_mode()
         self._enter_entry_flow()
+        if self._bot_difficulty is not None:
+            self.set_bot_difficulty(self._bot_difficulty)
+
+    def set_bot_difficulty(self, difficulty: str) -> str:
+        """Synchronously change the dedicated bot preset at boot/intermission. None opts out entirely (P2P)."""
+        with self._lifecycle:
+            if self._bot_difficulty is None or not self.engine or self._cancel.is_set():
+                return self.active_bot_difficulty
+            try:
+                from .better_bots import BetterBots, PRESETS
+                difficulty = difficulty.lower()
+                if difficulty == self.active_bot_difficulty:
+                    return difficulty
+                if difficulty not in PRESETS:
+                    raise ValueError("unknown bot preset")
+                if self._bots is None:
+                    self._bots = BetterBots(self.engine, self.exe)
+                    self._bot_settings_time = 0.0
+                self._poll_bot_settings()
+                self.active_bot_difficulty = self._bots.set_difficulty(difficulty)
+            except Exception as exc:
+                logging.getLogger("blr_node").warning(
+                    "Better Bots on port %d: could not apply %r, active=%s: %s",
+                    self.port, difficulty, self.active_bot_difficulty, exc)
+            return self.active_bot_difficulty
+
+    def _poll_bot_settings(self) -> None:
+        """Applies <data>/bots.toml when it changed. The first dedicated server with bots writes the default file."""
+        from .better_bots import Settings, write_default_settings
+        path = self.layout_cache.parent / "bots.toml"
+        log = logging.getLogger("blr_node")
+        try:
+            if not path.exists():
+                write_default_settings(path)
+            changed = path.stat().st_mtime
+            if changed == self._bot_settings_time:
+                return
+            self._bot_settings_time = changed
+            settings = Settings.load(path)
+            self._bots.configure(settings)
+            self._bot_trace = settings.trace
+            log.info("Better Bots on port %d: settings from %s: %s", self.port, path, settings)
+        except (OSError, ValueError) as exc:
+            log.warning("Better Bots on port %d: %s not applied: %s", self.port, path, exc)
+
+    def _write_bot_trace(self, players: list[PlayerState]) -> None:
+        notes = self._bots.notes()
+        if not notes or not self._bot_trace:
+            return
+        names = {p.player_id: p.name for p in players}
+        path = self.layout_cache.parent / f"bots-{self.port}.log"
+        if path.exists() and path.stat().st_size > 50_000_000:
+            path.replace(path.with_suffix(".old.log"))
+        with path.open("a", encoding="utf-8") as out:
+            out.writelines(self._bots.text(note, names) + "\n" for note in notes)
 
     def _refresh_dlc_unlockables(self) -> None:
         """Rebuild FoxDataStore_Unlockables provider arrays after RefreshDLC() merges DLC FoxMagazine/FoxUnlocks INIs."""
@@ -251,6 +338,40 @@ class GameProcess:
             self.engine.call_event(target, nmap["GenerateCachedUnlocks"], b"")
         except Exception as exc:
             logging.getLogger("blr_node").warning(f"could not refresh DLC unlockables store: {exc}")
+
+    def _load_balance_cdo_entries(self) -> None:
+        """Load optional runtime CDO balance overrides from ZZ_WeaponBalance/.blr-balance-cdo.txt once at boot."""
+        path = balance_cdo_path_for_exe(self.exe)
+        self._balance_cdo_entries = parse_balance_cdo_file(path) if path is not None else []
+        self._applied_balance_cdos.clear()
+        self._invalid_balance_cdos.clear()
+        self._last_balance_level = ""
+        if self._balance_cdo_entries:
+            logging.getLogger("blr_node").info(
+                f"loaded {len(self._balance_cdo_entries)} balance CDO override(s) from {path}"
+            )
+
+    def _apply_balance_cdo_overrides(self) -> int:
+        """Apply pending non-CPF_Config projectile/pawn CDO overrides into BLR.exe RAM."""
+        if not self._balance_cdo_entries or self.proc is None or self.objects is None:
+            return 0
+        try:
+            applied = apply_balance_cdo_entries(
+                self.proc,
+                self.objects,
+                self._balance_cdo_entries,
+                self._applied_balance_cdos,
+                invalid_cache=self._invalid_balance_cdos,
+            )
+            if applied:
+                logging.getLogger("blr_node").info(
+                    f"applied {applied} balance CDO override(s) "
+                    f"({len(self._applied_balance_cdos)}/{len(self._balance_cdo_entries)} active)"
+                )
+            return applied
+        except Exception as exc:
+            logging.getLogger("blr_node").warning(f"could not apply balance CDO overrides: {exc}")
+            return 0
 
     def login_main(self) -> bool:
         """Log this dedicated server into the Main Server (again). Used at boot and after the Main Server restarts:
@@ -307,6 +428,77 @@ class GameProcess:
             logging.getLogger("blr_node").warning(f"could not clear Default__FoxGameMP_OS.bForceTournamentMode: {exc}")
         return False
 
+    def _patch_does_game_have_players(self) -> bool:
+        """Patch FoxGRI.DoesGameHavePlayers() bytecode in RAM so a single midgame leave never ends the match.
+
+        Stock FoxGRI.DoesGameHavePlayers() requires Humans > 0 on BOTH teams in team games (&&) and Humans > 1 in
+        non-team games (DM/LMS), causing FoxGRI.OnPlayerLeft() to call EndGame(none, "Everyone Quit") whenever a
+        team drops to 0 humans (even with humans on the other team + bots) or DM drops from 2 humans to 1.
+        Patching EX_AndAnd (0x82) -> EX_OrOr (0x84) and EX_IntOne (0x26) -> EX_IntZero (0x25) keeps the match live
+        while at least 1 human remains, and still ends cleanly with "Everyone Quit" when 0 humans remain.
+        """
+        if self.proc is None or self.objects is None:
+            return False
+        log = logging.getLogger("blr_node")
+        try:
+            for o in self.objects.all():
+                if (self.objects.name(o) == "DoesGameHavePlayers"
+                        and self.objects.outer_name(o) == "FoxGRI"
+                        and self.objects.class_name(o) == "Function"):
+                    s_data, s_num = struct.unpack("<Ii", self.proc.read(o + 0x54, 8))
+                    if not s_data or not (64 <= s_num <= 4096):
+                        log.warning(f"FoxGRI.DoesGameHavePlayers unexpected Script TArray (data={s_data:#x}, num={s_num})")
+                        return False
+                    bc = self.proc.read(s_data, s_num)
+                    pat_and = b"\x04\x82\x97\x19\x2e"
+                    pat_or = b"\x04\x84\x97\x19\x2e"
+                    pat_one = b"\x26\x16\x04\x27\x04\x3a"
+                    pat_zero = b"\x25\x16\x04\x27\x04\x3a"
+                    if bc.count(pat_or) == 1 and bc.count(pat_zero) == 1:
+                        return True
+                    if bc.count(pat_and) != 1 or bc.count(pat_one) != 1:
+                        log.warning("FoxGRI.DoesGameHavePlayers bytecode signature mismatch; skipping RAM patch")
+                        return False
+                    idx_and = bc.index(pat_and) + 1
+                    idx_one = bc.index(pat_one)
+                    self.proc.write(s_data + idx_and, b"\x84")
+                    self.proc.write(s_data + idx_one, b"\x25")
+                    log.info(f"patched FoxGRI.DoesGameHavePlayers bytecode in RAM (team &&->|| @{idx_and}, ffa >1->>0 @{idx_one})")
+                    return True
+        except Exception as exc:
+            log.warning(f"could not patch FoxGRI.DoesGameHavePlayers: {exc}")
+        return False
+
+    def _patch_bot_landing(self) -> bool:
+        """Keeps the skeleton of a depot assault bot moving after it has landed. True when the patch is in place.
+
+        The landing ends with Mesh.bUpdateSkelWhenNotRendered = false, and a dedicated server renders nothing: the
+        hitbox and the gun stay high above the map, so bullets miss the bot and its own do a tenth of the damage.
+        """
+        if self.proc is None or self.objects is None:
+            return False
+        log = logging.getLogger("blr_node")
+        try:
+            for o in self.objects.all():
+                if (self.objects.name(o) != "CleanUpSpecialMove" or self.objects.class_name(o) != "Function"
+                        or self.objects.outer_name(o) != "FoxSpecialMove_AIEntry"):
+                    continue
+                data, size = struct.unpack("<Ii", self.proc.read(o + 0x54, 8))
+                code = self.proc.read(data, size) if data and 16 <= size <= 4096 else b""
+                # EX_LetBool, EX_InstanceVariable, property, then EX_True or EX_False, EX_FinalFunction
+                found = list(re.finditer(rb"\x2d\x01(.{4})\0{4}([\x27\x28])\x1c", code, re.DOTALL))
+                if (len(found) != 1 or self.objects.name(struct.unpack("<I", found[0][1])[0])
+                        != "bUpdateSkelWhenNotRendered"):
+                    log.warning("FoxSpecialMove_AIEntry.CleanUpSpecialMove has unexpected bytecode; skipping RAM patch")
+                    return False
+                if found[0][2] == b"\x28":
+                    self.proc.write(data + found[0].start(2), b"\x27")
+                    log.info("patched FoxSpecialMove_AIEntry.CleanUpSpecialMove in RAM (hitbox of depot assault bots)")
+                return True
+        except Exception as exc:
+            log.warning(f"could not patch FoxSpecialMove_AIEntry.CleanUpSpecialMove: {exc}")
+        return False
+
     def _clear_world_tournament_mode(self) -> None:
         """Clear WorldInfo.bTournamentMode and Game.bForceTournamentMode on the live world."""
         if self.proc is None or self.engine is None or self.layout is None:
@@ -345,6 +537,7 @@ class GameProcess:
         if not self.engine.gworld() or not self.engine.world_info() or self.engine.net_driver():
             return False
         self.engine.listen(self.port)
+        self._apply_balance_cdo_overrides()
         return True
 
     def _log_netmode(self, tag: str) -> None:
@@ -545,6 +738,9 @@ class GameProcess:
     def reset_match(self) -> None:
         """Reloads the current map (what `open <url>` does). Used when nobody is connected: `open` drops the net
         driver, and `relisten` brings it back. A connected client would be sent back to the main menu."""
+        self._applied_balance_cdos.clear()
+        self._invalid_balance_cdos.clear()
+        self._last_balance_level = ""
         self.engine.mark_dedicated()
         self.engine.exec(f"open {self.url}")
 
@@ -564,6 +760,9 @@ class GameProcess:
         """GameInfo.ProcessServerTravel: tells every connected client to load `url` with this server. `open` is the
         empty-server reload. The map change drops the net driver and `relisten` brings it back."""
         self.url = url
+        self._applied_balance_cdos.clear()
+        self._invalid_balance_cdos.clear()
+        self._last_balance_level = ""
         game = self.layout.off("WorldInfo", "Game")
         if game is None:
             raise RuntimeError("WorldInfo.Game was not in the layout")
@@ -625,15 +824,111 @@ class GameProcess:
             return
         proc.terminate()   # raises WinError when the process cannot be ended
         self.proc = None
+        self._mutators = None
+        self._bots = None
+        self.active_bot_difficulty = "stock"
         proc.close()
 
+    def apply_mutators(self, mutators: dict) -> list[str]:
+        """Makes the running server match `mutators` ({} = a normal server). Returns the keys in effect."""
+        if self.proc is None or self.engine is None or self.layout is None:
+            return []
+        if self._mutators is None:
+            if not mutators:
+                return []
+            self._mutators = MutatorRuntime(self)
+        if not mutators and self._mutators.idle:
+            return []
+        return self._mutators.apply(mutators)
+
     # state
+    def read_combat(self) -> list[Combatant]:
+        """Live pawn hit state for human-only mission harvest. Best-effort: a missing pawn is skipped."""
+        if not self.alive() or self.engine is None or self.layout is None or self.proc is None:
+            return []
+        try:
+            return self._read_combat()
+        except Exception as exc:
+            logging.getLogger("blr_node").debug("combat sample failed: %s", exc)
+            return []
+
+    def _read_combat(self) -> list[Combatant]:
+        p, lay = self.proc, self.layout
+        wi = self.engine.world_info()
+        gri = p.u32(wi + lay.off("WorldInfo", "GRI")) if wi else 0
+        if not gri:
+            return []
+        flag = lambda obj, cls, prop: bool(obj and lay.off(cls, prop) is not None
+                                           and p.u32(obj + lay.off(cls, prop)) & lay.mask(cls, prop))
+        pawn_off = lay.off("Controller", "Pawn")
+        health_off = lay.off("Pawn", "Health")
+        hit_off = lay.off("Pawn", "LastHitBy")
+        head_off = lay.off("GamePawn", "bLastHitWasHeadShot")
+        head_mask = lay.mask("GamePawn", "bLastHitWasHeadShot")
+        weapon_off = lay.off("FoxPawn", "MyFoxWeapon")
+        short_off = lay.off("FoxWeapon", "ShortName")
+        owner = lay.off("Actor", "Owner")
+        rows: list[Combatant] = []
+        for pri in p.tarray(gri + lay.off("GameReplicationInfo", "PRIArray"), PRI_LIMIT):
+            if not pri:
+                continue
+            controller = p.u32(pri + owner) if owner is not None else 0
+            pawn = p.u32(controller + pawn_off) if controller and pawn_off is not None else 0
+            health = p.i32(pawn + health_off) if pawn and health_off is not None else 0
+            last_hit = p.u32(pawn + hit_off) if pawn and hit_off is not None else 0
+            headshot = bool(pawn and head_off is not None and p.u32(pawn + head_off) & head_mask)
+            suffix = ""
+            if pawn and weapon_off is not None and short_off is not None:
+                weapon = p.u32(pawn + weapon_off)
+                if weapon:
+                    suffix = weapon_career_suffix(p.fstring(weapon + short_off)) or ""
+            rows.append(Combatant(
+                player_id=p.i32(pri + lay.off("PlayerReplicationInfo", "PlayerID")),
+                pri=pri,
+                controller=controller,
+                user_id=p.u32(pri + lay.off("PlayerReplicationInfo", "UniqueId")),
+                bot=flag(pri, "PlayerReplicationInfo", "bBot"),
+                deaths=max(
+                    0,
+                    p.i32(pri + lay.off("PlayerReplicationInfo", "Deaths")),
+                    self._i32(pri, "FoxPRI", "TotalDeaths") or 0,
+                ),
+                health=health,
+                pawn=pawn,
+                last_hit_by=last_hit,
+                headshot=headshot,
+                weapon_suffix=suffix,
+            ))
+        deaths = {row.player_id: row.deaths for row in rows}
+        if any(self._combat_deaths.get(key) != count for key, count in deaths.items()):
+            for row in rows:
+                if not row.bot and row.user_id > 0:
+                    row.weapon_kills = harvest_weapon_kills(p, lay, self.objects, row.pri)
+        self._combat_deaths = deaths
+        return rows
+
     def snapshot(self) -> Snapshot:
         """Match state read from the game's memory. Every read is exact (`strict_reads`): a failed or short read
         raises instead of turning into zeros, because the supervisor acts on this ("the PRI array is empty" would
         make everybody leave)."""
         with self.proc.strict_reads():
-            return self._snapshot()
+            snap = self._snapshot()
+        if self._bots is not None:
+            try:
+                self._poll_bot_settings()
+                self._write_bot_trace(snap.players)
+            except OSError as exc:
+                logging.getLogger("blr_node").debug("bot trace: %s", exc)
+        if self._balance_cdo_entries:
+            level_changed = bool(snap.level) and snap.level != self._last_balance_level
+            if level_changed:
+                self._last_balance_level = snap.level
+            if level_changed or (
+                len(self._applied_balance_cdos) + len(self._invalid_balance_cdos)
+                < len(self._balance_cdo_entries)
+            ):
+                self._apply_balance_cdo_overrides()
+        return snap
 
     def _snapshot(self) -> Snapshot:
         p, lay, eng = self.proc, self.layout, self.engine
@@ -813,7 +1108,8 @@ class GameProcess:
             game_gp=game_gp,
             bonus_gp=bonus_gp,
             suicides=suicides,
-            on_winning_team=flag(pri, "FoxPRI", "bOnWinningTeam"))
+            on_winning_team=flag(pri, "FoxPRI", "bOnWinningTeam"),
+            career=harvest_pri_career(p, lay, self.objects, pri) if not flag(pri, "PlayerReplicationInfo", "bBot") else {})
 
     def mounted_dlc_packages(self) -> dict[str, dict]:
         """Read-only probe of `NetDriver->MasterMap->List` for custom DLC logical packages.

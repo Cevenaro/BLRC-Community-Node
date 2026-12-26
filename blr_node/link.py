@@ -8,17 +8,18 @@ import json
 import os
 import ssl
 import time
-from dataclasses import asdict
+from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from . import __version__, log
-from .config import Config
-from .dlc import DlcStore
+from .config import Config, validate_bot_difficulty
+from .dlc import DlcStore, NodeDlcError, is_fs_lock_error
 from .fsutil import atomic_write
+from .identity_sync import IdentitySync
 from .shim import Tickets
 
 if TYPE_CHECKING:
@@ -31,7 +32,8 @@ ONBOARD_LOCK_SECONDS = 600
 # Events that must reach the Main Server: written to the outbox file, resent until the Main Server acks them.
 RELIABLE = {"match_end"}
 # Orders that restart or reconfigure servers: executed one at a time, in arrival order.
-SERIAL_ORDERS = {"configure_server", "reset_match", "restart_server", "set_servers", "dlc_apply", "dlc_remove"}
+SERIAL_ORDERS = {"configure_server", "reset_match", "restart_server", "set_servers", "turn_grant",
+                 "dlc_chunk", "dlc_apply", "dlc_remove"}
 WS_MAX_SIZE = 16 * 2 ** 20                           # a trimmed DLC zip (base64) travels in one message
 OUTBOX_MAX = 500
 RESEND_AFTER = 30  # seconds before an unacked report is sent again on a live link
@@ -140,7 +142,8 @@ def _tls_context(url: str) -> ssl.SSLContext | None:
 
 
 def _connect(cfg: Config):
-    return connect(cfg.main_server, ssl=_tls_context(cfg.main_server), open_timeout=15, ping_interval=20,
+    url = cfg.effective_main_url()
+    return connect(url, ssl=_tls_context(url), open_timeout=15, ping_interval=20,
                    ping_timeout=20, max_size=WS_MAX_SIZE)
 
 
@@ -149,26 +152,32 @@ def _connect(cfg: Config):
 # treats the node as protocol 1 (start_server / stop_server / kick only).
 # 3: every server description, player_joined and match_end carries `instance` (new per game process) and `epoch`
 # (match counter); the Main Server only pays reports that have them (checked against that match's participants).
-# 4: node software patches: orders patch_apply / patch_rollback / patch_status, `patch` block in hello and heartbeat.
+# 4: private node software updates; not part of the community node, so it does not list those orders.
 # 5: match_end players carry `counters` (Kill, Assist, and any FoxScoring event the node can read).
-PROTOCOL = 5
+# 6: hello may include `turn` (STUN/TURN beside the game servers). `turn_grant` adds short-lived credentials.
+PROTOCOL = 6
 # Bounded remote-control orders. Main Server can configure existing servers, reset matches, kick players, and
 # inspect logs/config when the node has opted in — it can never create or delete server instances remotely.
 ORDERS = ["kick", "configure_server", "reset_match", "restart_server", "get_config", "set_servers", "tail_log",
-          "dlc_apply", "dlc_remove", "dlc_status"]
+          "get_bots", "set_bots",
+          "dlc_chunk", "dlc_apply", "dlc_remove", "dlc_status",
+          "turn_grant"]
 REMOTE_ORDERS = {"kick", "configure_server", "reset_match", "restart_server", "get_config", "set_servers", "tail_log",
-                 "dlc_apply", "dlc_remove", "dlc_status"}
+                 "get_bots", "set_bots",
+                 "dlc_chunk", "dlc_apply", "dlc_remove", "dlc_status"}
 
 
-def _hello(cfg: Config, servers: list[dict], dlc: dict | None = None) -> dict:
+def _hello(cfg: Config, servers: list[dict], dlc: dict | None = None,
+           propose: dict | None = None) -> dict:
     return {"type": "hello", "dlc": dlc or {}, "name": cfg.name, "region": cfg.region,
             "public_host": cfg.public_host, "version": __version__, "protocol": PROTOCOL, "orders": ORDERS,
             "max_servers": cfg.max_servers, "port_range": list(cfg.port_range), "data_source": cfg.data_source,
-            "servers": servers, "remote_control": cfg.remote_control_enabled()}
+            "servers": servers, "remote_control": cfg.remote_control_enabled(),
+            "turn": dict(getattr(cfg, "turn_advertised", {}) or {}), "identity": {"propose": propose or {}}}
 
 
 async def _handshake(ws: ClientConnection, cfg: Config, servers: list[dict],
-                     dlc: dict | None = None) -> dict:
+                     dlc: dict | None = None, propose: dict | None = None) -> dict:
     """Challenge, then a signed hello. A welcome with no challenge is an older Main Server."""
     from .identity import ensure, sign
     first = json.loads(await asyncio.wait_for(ws.recv(), 15))
@@ -177,7 +186,7 @@ async def _handshake(ws: ClientConnection, cfg: Config, servers: list[dict],
     if first.get("type") != "challenge":
         raise ConnectionError(first.get("error") or "no challenge")
     public, private = ensure(cfg.data_dir)
-    hello = _hello(cfg, servers, dlc)
+    hello = _hello(cfg, servers, dlc, propose)
     hello["pubkey"] = public
     hello["signature"] = sign(private, str(first.get("nonce") or ""))
     await ws.send(json.dumps(hello))
@@ -251,12 +260,15 @@ class Link:
         self.onboard_state: str = "approved" if self.onboarded else "idle"
         self.onboard_expires_at: float = 0.0
         self.onboard_error: str = ""
+        self._wake_connect = asyncio.Event()
+        self._identity_reply = asyncio.Event()
         self._last_auto_join: float = 0.0
         # A restart of an already-approved node starts the 10-minute clock immediately. A node that has never
         # been approved leaves this empty, so the onboarding card stays available.
         self.down_since: float | None = time.time() if self.onboarded else None
         self.outbox = Outbox(cfg.data_dir / "outbox.jsonl")
         self.tickets = Tickets(self.request_ticket, cfg.ticket_ttl)
+        self.identity = IdentitySync(cfg)
         self._requests: dict[int, asyncio.Future] = {}
         self._request_ids = itertools.count(1)
         self._order_lock = asyncio.Lock()
@@ -271,6 +283,14 @@ class Link:
         if path.is_file():
             return
         atomic_write(path, f"{int(time.time())}\n")
+
+    async def force_reconnect(self) -> None:
+        """Immediately wake or cycle the Main Server link."""
+        self._wake_connect.set()
+        ws = self._ws
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                await ws.close()
 
     def note_up(self) -> None:
         self.down_since = None
@@ -360,13 +380,14 @@ class Link:
             try:
                 async with _connect(self.cfg) as ws:
                     welcome = await _handshake(ws, self.cfg, self.supervisor.describe() if self.supervisor else [],
-                                               self.dlc.scan())
+                                               self.dlc.scan(), self.identity.proposal())
                     if welcome.get("type") != "welcome":
                         raise ConnectionError(welcome.get("error", "no welcome"))
                     if welcome.get("data_source") == "shim":
                         self.cfg.data_source = "shim"
                     self.cfg.tier = str(welcome.get("tier") or "community")
-                    logger.info(f"connected to {self.cfg.main_server} as node {welcome.get('node_id')} "
+                    self.identity.accept(welcome.get("identity"))
+                    logger.info(f"connected to {self.cfg.effective_main_url()} as node {welcome.get('node_id')} "
                                 f"'{welcome.get('name')}' ({self.cfg.tier})")
                     attempt = 0
                     self._ws = ws
@@ -392,7 +413,7 @@ class Link:
                 logger.error(f"Main Server refused this node (HTTP {ex.response.status_code})")
             except ConnectionError as ex:
                 msg = str(ex) or type(ex).__name__
-                if "not approved" in msg.lower() and self.cfg.auto_onboard and not self.onboarded:
+                if ("not approved" in msg.lower() and self.cfg.auto_onboard and not self.onboarded):
                     if time.time() - self._last_auto_join >= 600:
                         self._last_auto_join = time.time()
                         try:
@@ -425,7 +446,34 @@ class Link:
             self.note_down()
             delay = RECONNECT_DELAYS[min(attempt, len(RECONNECT_DELAYS) - 1)]
             attempt += 1
-            await asyncio.sleep(delay)
+            self._wake_connect.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._wake_connect.wait(), delay)
+
+    async def advertise_turn(self) -> None:
+        """Tell Main Server the relay is up or down without dropping the game servers."""
+        ws = self._ws
+        if ws is None:
+            return
+        servers = self.supervisor.describe() if self.supervisor is not None else []
+        dlc = self.dlc.scan() if self.dlc is not None else {}
+        try:
+            await ws.send(json.dumps(_hello(self.cfg, servers, dlc, self.identity.proposal())))
+        except Exception as ex:
+            logger.warning(f"could not advertise TURN: {ex}")
+
+    async def send_identity(self, *fields: str) -> None:
+        """The operator saved name / region / public host: tell the Main Server now, or in the next hello."""
+        self.identity.edited(*fields)
+        propose = self.identity.proposal()
+        if self._ws is None or not propose:
+            return
+        self._identity_reply.clear()
+        try:
+            await self._ws.send(json.dumps({"type": "identity", "propose": propose}))
+            await asyncio.wait_for(self._identity_reply.wait(), 4)   # an older Main Server never answers
+        except (ConnectionClosed, asyncio.TimeoutError) as ex:
+            logger.warning(f"the Main Server has not confirmed {propose}: {ex or type(ex).__name__}")
 
     async def _heartbeat(self, ws: ClientConnection) -> None:
         while True:
@@ -461,6 +509,10 @@ class Link:
             except ConnectionClosed:
                 pass
             return
+        if kind in ("identity", "welcome"):   # a manager edit, the answer to ours, or the welcome of a repeated hello
+            self.identity.accept(m if kind == "identity" else m.get("identity"))
+            self._identity_reply.set()
+            return
         if order_id is None:
             if kind == "error":
                 logger.warning(f"Main Server: {m.get('error')}")
@@ -479,8 +531,92 @@ class Link:
     def _slot_occupied(slot) -> bool:
         return bool(slot.snapshot.occupied or any(t.left is None for t in slot.players.values()))
 
+    @staticmethod
+    def _normalize_dlc_restart_mode(raw: Any) -> str:
+        mode = str(raw or "when_empty").strip().lower()
+        if mode in ("now", "immediate"):
+            return "now"
+        if mode in ("when_empty", "none"):
+            return mode
+        return "when_empty"
+
+    async def _execute_dlc_order(self, action: str, bundle_dir: str, restart_raw: Any, op) -> dict:
+        """Run a DLC apply/remove, stopping running BLR.exe servers BEFORE swapping when the restart policy allows so
+        Windows/Wine does not fail with WinError 5 (open .upk handles). Stopped servers are always started back up in
+        `finally` even if the DLC operation raises."""
+        mode = self._normalize_dlc_restart_mode(restart_raw)
+        if self._dlc_restart_task is not None and not self._dlc_restart_task.done():
+            self._dlc_restart_task.cancel()
+            await asyncio.gather(self._dlc_restart_task, return_exceptions=True)
+
+        sup = self.supervisor
+        slots = list(sup.slots.values()) if sup is not None else []
+        occupied = [s for s in slots if self._slot_occupied(s)]
+        stop_before = bool(slots) and (mode == "now" or (mode == "when_empty" and not occupied))
+
+        stopped_specs: list[tuple[str, Any]] = []
+        restarted_keys: list[str] = []
+        try:
+            if stop_before and sup is not None:
+                logger.info(
+                    f"DLC {action} ({bundle_dir}): stopping {len(slots)} server(s) before swap (restart={mode})"
+                )
+                stop_targets = [
+                    (s.key, replace(s.spec, port=s.port) if is_dataclass(s.spec) else s.spec)
+                    for s in slots
+                ]
+                stop_results = await asyncio.gather(
+                    *(sup.stop(key, f"DLC {action}: {bundle_dir}") for key, _spec in stop_targets),
+                    return_exceptions=True,
+                )
+                first_stop_err: BaseException | None = None
+                for (key, spec), res_item in zip(stop_targets, stop_results):
+                    if key not in sup.slots:
+                        stopped_specs.append((key, spec))
+                    if isinstance(res_item, BaseException) and first_stop_err is None:
+                        first_stop_err = res_item
+                if first_stop_err is not None:
+                    raise first_stop_err
+
+            try:
+                res = await asyncio.to_thread(op)
+            except OSError as ex:
+                if is_fs_lock_error(ex) and slots and not stop_before:
+                    if mode == "when_empty" and occupied:
+                        raise NodeDlcError(
+                            f"Cannot {action} DLC bundle '{bundle_dir}' while game servers have active players "
+                            f"({len(occupied)}/{len(slots)} occupied; Windows/Wine locks open DLC files): {ex}. "
+                            f"Wait until all servers are empty or retry with Restart policy = 'Restart immediately'."
+                        ) from ex
+                    raise NodeDlcError(
+                        f"Cannot {action} DLC bundle '{bundle_dir}' while {len(slots)} game server(s) are running "
+                        f"(Windows/Wine locks open DLC files): {ex}. "
+                        f"Retry with Restart policy = 'When server empty' (when empty) or 'Restart immediately'."
+                    ) from ex
+                raise
+        finally:
+            if stopped_specs and sup is not None and not getattr(sup, "_stopping", False):
+                for key, spec in stopped_specs:
+                    active_ports = {s.port for s in sup.slots.values()}
+                    spec_port = getattr(spec, "port", 0)
+                    if key in sup.slots or (spec_port and spec_port in active_ports):
+                        continue
+                    try:
+                        new_slot = await sup.start(spec, wait=False)
+                        restarted_keys.append(getattr(new_slot, "key", key))
+                    except Exception as ex:
+                        name = getattr(spec, "name", key)
+                        logger.error(f"DLC reload: failed to restart {name} ({key}): {ex!r}")
+
+        if stop_before:
+            reload_info = {"scheduled": restarted_keys, "deferred": []}
+        else:
+            reload_info = await self._reload_servers_for_dlc(mode)
+        return {**res, "restarted_servers": reload_info["scheduled"], "deferred_servers": reload_info["deferred"]}
+
     async def _reload_servers_for_dlc(self, mode: str = "when_empty") -> dict[str, list[str]]:
         """Schedule game-server restarts in the background so `dlc_apply` acks immediately instead of blocking across all slots."""
+        mode = self._normalize_dlc_restart_mode(mode)
         if self.supervisor is None or mode == "none":
             return {"scheduled": [], "deferred": []}
         immediate: list[str] = []
@@ -576,6 +712,10 @@ class Link:
                 by_port = {s.port: s for s in self.supervisor.cfg.servers if s.port}
                 if len(incoming) != len(self.supervisor.cfg.servers):
                     raise ValueError("remote control cannot add or remove server instances")
+                # Orders are applied sequentially. Reject an invalid preset before editing any slot.
+                for item in incoming:
+                    if "bot_difficulty" in item:
+                        validate_bot_difficulty(item["bot_difficulty"])
                 updated, restarted = [], []
                 for item in incoming:
                     port = int(item.get("port") or 0)
@@ -592,27 +732,65 @@ class Link:
                             updated.append(res["server"]["name"])
                 reply |= {"servers": [asdict(s) for s in self.supervisor.cfg.servers],
                           "started": [], "restarted": restarted, "updated": updated}
+            elif kind == "get_bots":
+                reply |= self.supervisor.get_bots()
+            elif kind == "set_bots":
+                logger.info(f"order: settings of the {m.get('bot')} depot bot: {m.get('values')}")
+                reply |= self.supervisor.set_bots(str(m.get("bot") or ""), dict(m.get("values") or {}))
             elif kind == "tail_log":
                 reply["lines"] = self.supervisor.tail_log(int(m.get("lines") or 200))
             elif kind == "dlc_status":
                 reply["dlc"] = await asyncio.to_thread(self.dlc.scan)
+            elif kind == "dlc_chunk":
+                import base64
+                data = base64.b64decode(str(m.get("data_b64") or ""), validate=True)
+                reply |= await asyncio.to_thread(
+                    self.dlc.stage_chunk,
+                    str(m.get("bundle_dir") or ""),
+                    int(m.get("offset") or 0),
+                    int(m.get("total") or 0),
+                    data,
+                )
             elif kind == "dlc_apply":
                 import base64
-                pack_raw = base64.b64decode(str(m.get("pack_b64") or ""), validate=True)
-                res = await asyncio.to_thread(
-                    self.dlc.apply,
-                    str(m.get("dlc_id") or ""),
-                    str(m.get("bundle_dir") or ""),
-                    pack_raw,
-                    str(m.get("sha256") or ""),
-                    m.get("manifest") if isinstance(m.get("manifest"), dict) else None,
-                )
-                reload_info = await self._reload_servers_for_dlc(str(m.get("restart") or "when_empty"))
-                reply |= {**res, "restarted_servers": reload_info["scheduled"], "deferred_servers": reload_info["deferred"]}
+                dlc_id = str(m.get("dlc_id") or "")
+                bundle_dir = str(m.get("bundle_dir") or "")
+                sha256 = str(m.get("sha256") or "")
+                manifest = m.get("manifest") if isinstance(m.get("manifest"), dict) else None
+                if m.get("pack_staged"):
+                    staged = self.dlc.staged_pack_path(bundle_dir)
+                    await asyncio.to_thread(self.dlc.validate_pack_file, bundle_dir, staged, sha256)
+                    apply = lambda: self.dlc.apply_file(dlc_id, bundle_dir, staged, sha256, manifest)
+                else:
+                    pack_raw = base64.b64decode(str(m.get("pack_b64") or ""), validate=True)
+                    validate_pack = getattr(self.dlc, "validate_pack", None)
+                    if callable(validate_pack):
+                        await asyncio.to_thread(validate_pack, bundle_dir, pack_raw, sha256)
+                    apply = lambda: self.dlc.apply(dlc_id, bundle_dir, pack_raw, sha256, manifest)
+                reply |= await self._execute_dlc_order("apply", bundle_dir, m.get("restart"), apply)
             elif kind == "dlc_remove":
-                res = await asyncio.to_thread(self.dlc.remove, str(m.get("bundle_dir") or ""))
-                reload_info = await self._reload_servers_for_dlc(str(m.get("restart") or "when_empty"))
-                reply |= {**res, "restarted_servers": reload_info["scheduled"], "deferred_servers": reload_info["deferred"]}
+                bundle_dir = str(m.get("bundle_dir") or "")
+                validate_dir = getattr(self.dlc, "validate_bundle_dir", None)
+                if callable(validate_dir):
+                    await asyncio.to_thread(validate_dir, bundle_dir)
+                reply |= await self._execute_dlc_order(
+                    "remove",
+                    bundle_dir,
+                    m.get("restart"),
+                    lambda: self.dlc.remove(bundle_dir),
+                )
+            elif kind == "turn_grant":
+                turn = getattr(self, "turn", None)
+                if turn is None:
+                    raise RuntimeError("this node is not running a TURN server")
+                await turn.add_credentials(
+                    str(m.get("username") or ""),
+                    str(m.get("password") or ""),
+                    int(m.get("quota") or 1),
+                    int(m.get("lifetime_ms") or 0),
+                    user_id=m.get("user_id") or "",
+                )
+                reply["ok"] = True
             elif kind == "kick":
                 logger.info(f"order: kick player {m.get('player_id')} / user {m.get('user_id')} from "
                             f"{m.get('key')}: {m.get('reason', '')}")

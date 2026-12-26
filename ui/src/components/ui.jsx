@@ -223,13 +223,15 @@ export function Spinner({ label = 'Loading...' }) {
   );
 }
 
-export function Modal({ open, title, children, footer, onClose, wide }) {
+/** `full` uses the whole window: title and footer stay put, and on a wide screen the content scrolls itself. */
+export function Modal({ open, title, children, footer, onClose, wide, full }) {
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4" onMouseDown={(e) => e.target === e.currentTarget && onClose?.()}>
-      <div className={cx('max-h-[90vh] w-full overflow-auto rounded-xl border border-slate-700 bg-slate-900 shadow-2xl', wide ? 'max-w-3xl' : 'max-w-md')}>
+      <div className={cx('w-full rounded-xl border border-slate-700 bg-slate-900 shadow-2xl',
+        full ? 'flex h-full flex-col overflow-hidden' : cx('max-h-[90vh] overflow-auto', wide ? 'max-w-3xl' : 'max-w-md'))}>
         <div className="border-b border-slate-800 px-5 py-3 text-base font-semibold text-slate-100">{title}</div>
-        <div className="px-5 py-4">{children}</div>
+        <div className={cx('px-5 py-4', full && 'flex min-h-0 flex-1 flex-col overflow-y-auto xl:overflow-hidden')}>{children}</div>
         {footer && <div className="flex justify-end gap-2 border-t border-slate-800 px-5 py-3">{footer}</div>}
       </div>
     </div>

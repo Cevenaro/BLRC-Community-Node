@@ -2,18 +2,24 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from blr_node import config as config_mod  # noqa: E402
 from blr_node import supervisor as supervisor_mod  # noqa: E402
-from blr_node.game.process import PlayerState, Snapshot  # noqa: E402
+from blr_node.catalog import launch_url  # noqa: E402
+from blr_node.game.process import GameProcess, PlayerState, Snapshot  # noqa: E402
+from blr_node.link import Link  # noqa: E402
+from blr_node.panel.server import HttpError, Panel  # noqa: E402
 from blr_node.supervisor import Slot, Supervisor, Tracked  # noqa: E402
 
 
@@ -156,6 +162,227 @@ class RuntimeBase(unittest.IsolatedAsyncioTestCase):
             if until and until():
                 return True
         return until() if until else None
+
+
+class PresetGame(RunGame):
+    def __init__(self, *args, bot_difficulty):
+        super().__init__(*args)
+        self.active_bot_difficulty = bot_difficulty
+        self.changes = []
+
+    def set_bot_difficulty(self, difficulty):
+        self.changes.append(difficulty)
+        self.active_bot_difficulty = difficulty
+        return difficulty
+
+
+class BotDifficultyTests(RuntimeBase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.sup.game_factory = PresetGame
+        self.cfg.remote_control = True
+        self.panel = Panel(self.cfg, self.sup, None, None)
+        self.link = Link(self.cfg)
+        self.link.supervisor = self.sup
+
+    async def order(self, kind, **fields):
+        ws = AsyncMock()
+        await self.link._order(ws, {"type": kind, "id": 1, **fields})
+        return json.loads(ws.send.await_args.args[0])
+
+    async def rotate(self, servers, **options):
+        return await self.panel._set_rotation({"body": json.dumps({"servers": servers, **options}).encode()})
+
+    async def test_config_defaults_validation_and_no_native_difficulty(self):
+        self.cfg.path.write_text('[[servers]]\nname = "legacy"\n', encoding="utf-8")
+        self.assertEqual(config_mod.load(self.cfg.path).servers[0].bot_difficulty, "hard")
+        os = config_mod.ServerSpec(map="Centre", mode="OS", max_players=4)
+        for preset in ("stock", "easy", "normal", "hard", "veteran"):
+            spec = replace(os, bot_difficulty=preset)
+            self.assertEqual(launch_url(spec), launch_url(os))
+            self.cfg.path.write_text(f'[[servers]]\nname = "os"\nmap = "{spec.map}"\nmode = "{spec.mode}"\n'
+                                     f'bots = {spec.bots}\nbot_difficulty = "{preset}"\n', encoding="utf-8")
+            saved = config_mod.load(self.cfg.path).servers[0]
+            self.assertEqual((saved.bot_difficulty, saved.bots), (preset, 0))
+        for value in ("", "Hard", "expert", None, 0, [], False):
+            with self.assertRaisesRegex(ValueError, "bot_difficulty"):
+                config_mod.ServerSpec.from_dict({"bot_difficulty": value})
+
+    async def test_depot_bot_settings_are_read_and_saved_remotely(self):
+        await self.sup.start(replace(self.spec("A", True), bot_difficulty="easy"))
+        path = self.cfg.data_dir / "bots.toml"
+        told = await self.order("get_bots")
+        self.assertFalse(path.exists())
+        self.assertEqual(told["bots"], told["defaults"])
+        self.assertEqual([(s["name"], s["bot_difficulty"]) for s in told["servers"]], [("A", "easy")])
+        saved = await self.order("set_bots", bot="mk2", values={"health": 2.0, "cp_per_kill": 75})
+        self.assertEqual((saved["bots"]["mk2"]["health"], saved["bots"]["mk2"]["cp_per_kill"]), (2.0, 75))
+        self.assertEqual(saved["bots"]["mk1"], told["bots"]["mk1"])
+        refused = await self.order("set_bots", bot="mk2", values={"speed": 2})
+        self.assertFalse(refused["ok"])
+        self.assertIn("speed", refused["error"])
+        self.assertEqual((await self.order("get_bots"))["bots"], saved["bots"])
+        self.cfg.remote_control = False
+        self.assertFalse((await self.order("set_bots", bot="mk2", values={}))["ok"])
+
+    async def test_remote_change_waits_for_intermission_and_isolated_per_slot(self):
+        a = await self.sup.start(replace(self.spec("A", True), bots=9, max_players=24))
+        b = await self.sup.start(replace(self.spec("B", True), bot_difficulty="easy"))
+        first, other = a.game, b.game
+        players = [pri(), replace(pri(0, 4), bot=True)]
+        first.next = Snapshot(game_status=3, game_status_known=True, level="OffShore", players=players)
+        await self.sup._poll(a)
+        self.assertEqual([s["active_bot_difficulty"] for s in self.sup.describe()], ["hard", "easy"])
+        result = await self.order("configure_server", key=a.key, spec={"bot_difficulty": "veteran"})
+        self.assertFalse(result["restarted"])
+        row = result["server"]
+        self.assertEqual((row["bot_difficulty"], row["active_bot_difficulty"]), ("veteran", "hard"))
+        self.assertEqual((row["configured_bots"], row["bots"], row["players"]), (9, 1, 1))
+        self.assertEqual(config_mod.load(self.cfg.path).servers[0].bot_difficulty, "veteran")
+        for status in (3, 4, 2, 3, 4):
+            first.next = replace(first.next, game_status=status)
+            await self.sup._poll(a)
+        self.assertEqual(first.changes, [])
+        first.next = Snapshot(game_status=1, game_status_known=True, players=[pri()])
+        other.next = Snapshot(game_status=1, game_status_known=True)
+        await self.sup._poll(a)
+        await self.sup._poll(a)
+        await self.sup._poll(b)
+        self.assertEqual(first.changes, ["veteran"])
+        self.assertEqual(other.changes, [])
+        self.assertEqual([s["active_bot_difficulty"] for s in self.sup.describe()], ["veteran", "easy"])
+        self.assertEqual(a.describe()["players"], 1)
+        self.assertEqual((a.game, b.game), (first, other))
+        self.assertFalse(any(e["type"] in ("player_left", "server_stopped") for e in self.events))
+
+    async def test_panel_and_legacy_bulk_edits_preserve_saved_settings(self):
+        a = await self.sup.start(replace(self.spec("A", True), bots=6, max_players=20, bot_difficulty="easy"))
+        b = await self.sup.start(replace(self.spec("B", True), bot_difficulty="normal"))
+        first = a.game
+        first.next = Snapshot(game_status=1, game_status_known=True)
+        await self.sup._poll(a)
+        result = await self.rotate([{"name": "A", "bot_difficulty": "stock"}, {"name": "B"}])
+        self.assertEqual(result["restarted"], [])
+        self.assertIs(a.game, first)
+        await self.sup._poll(a)
+        self.assertEqual(first.changes, ["stock"])
+        self.assertEqual((a.spec.bots, a.spec.max_players, b.spec.bots), (6, 20, 0))
+        rows = self.panel._rotation()["servers"]
+        for row in rows:
+            row.pop("bot_difficulty")
+        rows[0]["min_players"] = 2
+        await self.rotate(rows)
+        rows[1]["min_players"] = 3
+        self.assertTrue((await self.order("set_servers", servers=rows))["ok"])
+        self.assertTrue((await self.order("configure_server", key=a.key, spec={"min_players": 1}))["ok"])
+        saved = config_mod.load(self.cfg.path).servers
+        self.assertEqual([(s.bot_difficulty, s.bots, s.min_players) for s in saved],
+                         [("stock", 6, 1), ("normal", 0, 3)])
+        rows[0]["bot_difficulty"] = "veteran"
+        rows[1]["bot_difficulty"] = None
+        self.assertFalse((await self.order("set_servers", servers=rows))["ok"])
+        with self.assertRaises(HttpError) as error:
+            await self.rotate(rows)
+        self.assertEqual(error.exception.status, 400)
+        self.assertEqual(a.spec.bot_difficulty, "stock")
+        self.assertEqual(config_mod.load(self.cfg.path).servers, saved)
+
+    async def test_sparse_bulk_saves_preserve_current_rotation_playlist_and_sibling(self):
+        spec = config_mod.ServerSpec.from_dict({
+            "name": "A", "maps": ["Metro", "Vertigo", "OffShore"], "modes": ["TDM", "DM", "TDM"],
+            "map_index": 1, "mode_index": 1, "bots": 9, "max_players": 24, "time_limit": 14,
+        }, persistent=True)
+        a = await self.sup.start(spec)
+        b = await self.sup.start(replace(spec, name="B", bots=0, playlist="TDM_Extended", bot_difficulty="easy"))
+        games = (a.game, b.game)
+        # The forms were opened before this rotation advanced.
+        a.spec.advance()
+        expected = [replace(a.spec, bot_difficulty="veteran"), replace(b.spec)]
+        result = await self.order("set_servers", servers=[{"name": "A", "bot_difficulty": "veteran"}, {"name": "B"}])
+        self.assertEqual((result["updated"], result["restarted"]), (["A"], []))
+        self.assertEqual(config_mod.load(self.cfg.path).servers, expected)
+        expected[1].bot_difficulty = "stock"
+        result = await self.rotate([{"name": "A"}, {"name": "B", "bot_difficulty": "stock"}], existing_only=True)
+        self.assertEqual((result["updated"], result["restarted"]), (["B"], []))
+        self.assertEqual(config_mod.load(self.cfg.path).servers, expected)
+        self.assertEqual((a.game, b.game), games)
+        self.assertFalse(any(game.stopped for game in games))
+
+    async def test_sparse_panel_save_cannot_replace_a_changed_roster(self):
+        a = await self.sup.start(self.spec("A", True))
+        b = await self.sup.start(self.spec("B", True))
+        with self.assertRaises(HttpError) as error:
+            await self.rotate([{"name": "A", "bot_difficulty": "easy"}], existing_only=True)
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(a.spec.bot_difficulty, "hard")
+        self.assertEqual(list(self.sup.slots.values()), [a, b])
+        self.assertFalse(b.game.stopped)
+
+    async def test_missing_component_reports_stock_without_poll_failures(self):
+        slot = await self.sup.start(self.spec("A", True))
+        game = slot.game
+        game.active_bot_difficulty = "stock"
+        game.next = Snapshot(game_status=1, game_status_known=True)
+        game.set_bot_difficulty = Mock(return_value="stock")
+        await self.sup.configure_server(slot.key, {"bot_difficulty": "easy"})
+        await self.sup._poll(slot)
+        await self.sup._poll(slot)
+        game.set_bot_difficulty.assert_called_once_with("easy")
+        self.assertEqual(slot.describe()["active_bot_difficulty"], "stock")
+        game.set_bot_difficulty.side_effect = FileNotFoundError("missing component")
+        await self.sup.configure_server(slot.key, {"bot_difficulty": "normal"})
+        await self.sup._poll(slot)
+        self.assertEqual((slot.failures, slot.spec.bot_difficulty), (0, "normal"))
+        self.assertEqual(slot.describe()["active_bot_difficulty"], "stock")
+        self.assertFalse(game.stopped)
+
+    async def test_real_game_process_preset_switch_reports_last_acknowledged_value(self):
+        # Exercise the real constructor, opt-in and setter across the supervisor boundary. Only
+        # process startup, the synthetic snapshots and the game-thread acknowledgement are faked.
+        self.sup.game_factory = GameProcess
+        with patch.object(GameProcess, "boot"):
+            slot = await self.sup.start(replace(self.spec("A", True), bot_difficulty="stock"))
+        game = slot.game
+        game.proc = Mock(pid=7010)
+        game.proc.working_set.return_value = game.proc.cpu_seconds.return_value = 0
+        game.engine = Mock()
+        game.relisten = Mock(return_value=False)
+        game.steer_rotation = Mock(return_value="")
+        game.snapshot = Mock(return_value=Snapshot(game_status=1, game_status_known=True))
+        with patch("blr_node.game.better_bots.BetterBots") as component:
+            component.return_value.set_difficulty.side_effect = ["normal", TimeoutError("no acknowledgement")]
+            await self.sup.configure_server(slot.key, {"bot_difficulty": "normal"})
+            await self.sup._poll(slot)
+            component.assert_called_once_with(game.engine, game.exe)
+            self.assertEqual(slot.describe()["active_bot_difficulty"], "normal")
+            await self.sup.configure_server(slot.key, {"bot_difficulty": "hard"})
+            with self.assertLogs("blr_node", level="WARNING"):
+                await self.sup._poll(slot)
+            await self.sup._poll(slot)
+            self.assertEqual(component.return_value.set_difficulty.call_count, 2)
+        row = slot.describe()
+        self.assertEqual((row["bot_difficulty"], row["active_bot_difficulty"]), ("hard", "normal"))
+        self.assertEqual(row["poll_failures"], 0)
+        self.assertIs(slot.game, game)
+
+    async def test_bulk_change_during_boot_keeps_auto_ports_and_other_slot(self):
+        self.sup.update_boot_concurrency(1)
+        async with self.sup._boot_gate:
+            a = await self.sup.start(self.spec("A", True), wait=False)
+            b = await self.sup.start(self.spec("B", True), wait=False)
+            await asyncio.sleep(0)  # Both game objects exist but neither has entered boot().
+            first, other = a.game, b.game
+            rows = (await self.order("get_config"))["servers"]
+            rows[0]["bot_difficulty"] = "normal"
+            result = await self.order("set_servers", servers=rows)
+            self.assertEqual((result["updated"], result["restarted"]), (["A"], []))
+        await asyncio.gather(a.task, b.task)
+        self.assertEqual((a.game, b.game), (first, other))
+        self.assertEqual([s.port for s in config_mod.load(self.cfg.path).servers], [0, 0])
+        first.next = Snapshot(game_status=1, game_status_known=True)
+        await self.sup._poll(a)
+        self.assertEqual(first.changes, ["normal"])
+        self.assertEqual(other.changes, [])
 
 
 class WatchdogTests(RuntimeBase):
@@ -404,6 +631,40 @@ class PlayerFilterTests(RuntimeBase):
         (report,) = self.of("match_end")
         (row,) = report["players"]
         self.assertEqual((row["user_id"], row["kills"]), (1000, 6))
+
+    async def test_rejoin_after_epoch_roll_reports_the_live_session(self):
+        """Leave after the roll, rejoin under a new player id: one row, and it is the new session."""
+        playing = dict(map="FoxEntry", game_status=3, game_status_known=True, level="OffShore")
+        first = pri(1000, 3, kills=4)
+        first.round_xp = 100
+        await self.poll(Snapshot(**playing, players=[first]))
+        await self.poll(Snapshot(map="FoxEntry", game_status=4, game_status_known=True, level="OffShore",
+                                 match_over=True, winner_team=0, elapsed=100, players=[first]))
+        # Still connected through the roll, so the old id is kept with zeroed stats.
+        await self.poll(Snapshot(map="FoxEntry", game_status=1, game_status_known=True,
+                                 players=[pri(1000, 3)]))
+        # Disconnects after that roll. The old id would otherwise survive into the next report.
+        await self.poll(Snapshot(map="FoxEntry", game_status=1, game_status_known=True, players=[]))
+        self.assertIn(3, self.slot.players)
+        self.assertIsNotNone(self.slot.players[3].left)
+        live = pri(1000, 9, kills=11)
+        live.round_xp, live.game_gp, live.end_xp = 4035, 120, 500
+        await self.poll(Snapshot(**playing, players=[live]))
+        self.assertNotIn(3, self.slot.players)
+        self.assertIn(9, self.slot.players)
+        self.slot.match_id = "rejoined"
+        self.slot.players[9].joined = time.time() - 360
+        self.slot.match_started = self.slot.players[9].joined
+        ghost = pri(1000, 3, inactive=True)
+        ghost.end_xp = 500
+        await self.poll(Snapshot(map="FoxEntry", game_status=4, game_status_known=True, level="OffShore",
+                                 match_over=True, winner_team=0, elapsed=360, players=[live, ghost]))
+        report = self.of("match_end")[-1]
+        self.assertEqual(len(report["players"]), 1)
+        row = report["players"][0]
+        self.assertEqual((row["user_id"], row["kills"], row["round_xp"], row["game_gp"], row["end_xp"]),
+                         (1000, 11, 4035, 120, 500))
+        self.assertGreaterEqual(row["seconds"], 300)
 
     async def test_spectator_only_is_connected_but_not_reported(self):
         await self.poll(Snapshot(map="OffShore", players=[pri(1000, 3, kills=2), pri(1001, 4, spectator=True)]))

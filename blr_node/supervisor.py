@@ -14,6 +14,8 @@ from . import crashlog
 from . import log
 from .catalog import find_map, find_mode, launch_options_key, launch_url, map_by_index, same_map, validate_rotation
 from .config import Config, ServerSpec
+from .game.career import merge_career
+from .game.combat import CombatTracker
 from .game.process import BootCancelled, GameProcess, PlayerState, Snapshot
 
 logger = log.get("Servers")
@@ -67,6 +69,8 @@ class Slot:
     # Health (F17). Times are time.monotonic(). One poll task per slot runs at a time (`poll_task`), independent of
     # the other slots, so a slow or hung server cannot delay the rest.
     poll_task: asyncio.Task | None = None
+    combat: CombatTracker = field(default_factory=CombatTracker)
+    combat_task: asyncio.Task | None = None
     poll_started: float = 0.0
     last_snapshot: float = 0.0                # last successful snapshot
     last_tick: int = -1
@@ -87,6 +91,33 @@ class Slot:
     countdown_since: float = 0.0
     transition_warned: bool = False
     last_transition: str = ""
+    # Last request sent to this process, not necessarily what it managed to activate.
+    requested_bot_difficulty: str = ""
+    mutators_active: list = field(default_factory=list)   # what the running process has in effect
+    mutator_error: str = ""
+    # A playlist that replaced the rotation of a running server: its current entry is still to be played.
+    entry_pending: bool = False
+    # The next match, when the game had already loaded its mode before an edit asked for another: map, mode, mutators.
+    carried: tuple | None = None
+    held_mutators: dict | None = None   # of the match being played, when the spec no longer has them
+    match_mode: str = ""                # of the match being played, or the last one
+
+    def coming(self, n: int = 1) -> tuple[str, str, dict]:
+        """Map, mode and mutators of the n-th match from now, without the one being played."""
+        if self.carried:
+            if n == 1:
+                return self.carried
+            n -= 1
+        steps = n - 1 if self.matches_started == 0 or self.entry_pending else n
+        return self.spec.map_after(steps), self.spec.mode_after(steps), self.spec.mutators_after(steps)
+
+    def mutators_now(self) -> dict:
+        """The next match's set from the moment the round end screen is over, so it is there before anyone spawns."""
+        if self.spec.playlist:
+            return self.spec.mutators
+        if not self.match_latched and self.snapshot.game_status != 4:
+            return self.coming()[2]
+        return self.spec.mutators_after(0) if self.held_mutators is None else self.held_mutators
 
     def describe(self, stale_after: float = 10.0) -> dict:
         s = self.snapshot
@@ -98,7 +129,7 @@ class Slot:
         nxt_info = map_by_index(s.next_map_index)
         return {"key": self.key, "port": self.port, "name": self.spec.name,
                 "map": s.level or self.pending_map or self.spec.map,
-                "mode": self.spec.mode,
+                "mode": (self.match_mode if self.match_latched else "") or self.spec.mode,
                 "world": s.map, "level": s.level, "levels": list(s.levels),
                 "game_status": s.game_status, "game_flow": s.game_flow,
                 "menu_time": s.menu_time, "next_map": s.next_map_index,
@@ -114,6 +145,13 @@ class Slot:
                 "modes": list(self.spec.modes or [self.spec.mode]),
                 "repeat_maps": self.spec.repeat_maps, "repeat_modes": self.spec.repeat_modes,
                 "players": len(online), "bots": s.bots, "max_players": self.spec.max_players,
+                "configured_bots": self.spec.bots, "bot_difficulty": self.spec.bot_difficulty,
+                "mutators": self.spec.mutators,
+                "match_mutators": self.spec.match_mutators, "shuffle": self.spec.shuffle,
+                "mutators_active": list(self.mutators_active) if self.state == "running" else [],
+                "mutators_now": self.mutators_now() if self.state == "running" else {},
+                "active_bot_difficulty": getattr(self.game, "active_bot_difficulty", "stock")
+                                         if self.state == "running" else "stock",
                 "has_password": bool(self.spec.password), "persistent": self.spec.persistent, "state": self.state,
                 "pid": self.game.pid if self.game else 0,
                 "rss": self.game.proc.working_set() if self.game and self.game.proc and self.game.alive() else 0,
@@ -173,6 +211,18 @@ class Supervisor:
                 "port_range": list(cfg.port_range), "tick_rate": cfg.tick_rate, "data_source": cfg.data_source,
                 "login_host": cfg.login_host, "servers": [asdict(s) for s in cfg.servers]}
 
+    def get_bots(self) -> dict:
+        from .game.better_bots import describe_depot_bots
+        return {**describe_depot_bots(self.cfg.data_dir / "bots.toml"),
+                "servers": [{"name": s.spec.name, "state": s.state, "bot_difficulty": s.spec.bot_difficulty}
+                            for s in self.slots.values()]}
+
+    def set_bots(self, bot: str, values: dict) -> dict:
+        """Saves settings of a depot assault bot. Every running server of the node uses them within seconds."""
+        from .game.better_bots import save_depot_bot
+        save_depot_bot(self.cfg.data_dir / "bots.toml", bot, values)
+        return self.get_bots()
+
     def _remember(self, spec: ServerSpec) -> None:
         """Keeps a persistent spec in data/servers.json so it is restarted after a node restart."""
         if spec.persistent and not any(s.name == spec.name for s in self.cfg.servers):
@@ -206,9 +256,21 @@ class Supervisor:
         launch_url(spec)
 
     @staticmethod
+    def _preset_only(slot: Slot, spec: ServerSpec) -> bool:
+        # Auto-allocated ports and one-map specs can be expanded by an editor round trip.
+        old = slot.spec
+        return spec.port in (0, slot.port) and spec == replace(
+            old, port=spec.port, maps=old.maps or [old.map], modes=old.modes or [old.mode],
+            bot_difficulty=spec.bot_difficulty,
+        )
+
+    @staticmethod
     def _can_hot_steer(slot: Slot, new_spec: ServerSpec) -> bool:
         """True when an update to `slot` can take effect in FoxEntry without restarting BLR.exe."""
         old = slot.spec
+        if slot.state != "running":
+            # An in-flight boot can pick up a new preset at its first intermission.
+            return slot.state in ("starting", "restarting") and Supervisor._preset_only(slot, new_spec)
         if new_spec.port not in (0, slot.port):
             return False
         if launch_options_key(old) != launch_options_key(new_spec):
@@ -220,19 +282,83 @@ class Supervisor:
             new_mode = find_mode(new_spec.mode)
             if (old_mode.game_class if old_mode else "") != (new_mode.game_class if new_mode else ""):
                 return False
+        elif Supervisor._mode_is_loaded(slot, new_spec) and not slot.snapshot.humans:
+            return False    # nobody to disconnect, and the new list starts with its own first match
         return True
 
+    @staticmethod
+    def _starts_over(slot: Slot, new_spec: ServerSpec) -> bool:
+        """A changed playlist starts from its first match."""
+        return new_spec.paired and not new_spec.same_matches(slot.spec)
+
+    @staticmethod
+    def _mode_is_loaded(slot: Slot, new_spec: ServerSpec) -> bool:
+        """True when the game already runs the next match's mode and `new_spec` wants another one there. The mode is
+        only read at the round end."""
+        if slot.matches_started == 0 or slot.match_latched or slot.snapshot.game_status == 4 or new_spec.playlist:
+            return False
+        steps = 0 if Supervisor._starts_over(slot, new_spec) or (slot.entry_pending and new_spec.paired) else 1
+        loaded, wanted = find_mode(slot.coming()[1]), find_mode(new_spec.mode_after(steps))
+        return (loaded and loaded.game_class) != (wanted and wanted.game_class)
+
     def _apply_hot_spec(self, slot: Slot, new_spec: ServerSpec) -> None:
-        new_spec.port = slot.port
+        if not self._preset_only(slot, new_spec):
+            slot.last_steer = ""
+            slot.steered_round = False
+            new_spec.port = slot.port
+            loaded, now = self._mode_is_loaded(slot, new_spec), slot.mutators_now()
+            slot.carried = slot.coming() if loaded else None
+            if slot.matches_started and self._starts_over(slot, new_spec):
+                slot.entry_pending = True
+                slot.held_mutators = now if slot.match_latched or slot.snapshot.game_status == 4 else None
+            elif not new_spec.paired:
+                slot.entry_pending, slot.held_mutators = False, None
         new_spec.persistent = slot.spec.persistent
         slot.spec = new_spec
-        slot.last_steer = ""
-        slot.steered_round = False
+
+    @staticmethod
+    def _merge_playlist(old: ServerSpec, row: dict) -> dict:
+        """`row` with the playlist settings an older editor does not send, as long as the matches are the same."""
+        same = all(row.get(k, getattr(old, k)) == getattr(old, k) for k in ("maps", "modes"))
+        return {"shuffle": old.shuffle, "match_mutators": old.match_mutators, **row} if same else row
+
+    @staticmethod
+    def _place(spec: ServerSpec, old: ServerSpec | None) -> None:
+        """Where an edited playlist goes on."""
+        if spec.paired:
+            if old is not None and spec.same_matches(old):
+                spec.keep_position(old)
+            else:
+                spec.start_playlist()
 
     async def set_servers(self, raw: list[dict]) -> dict:
         """Local node panel CRUD: replaces the persistent server list. Steerable edits apply live without dropping
         matches; launch-URL or port edits restart only that slot; removed slots stop; added slots start."""
-        specs = [ServerSpec.from_dict(r, persistent=True) for r in raw]
+        by_port = {slot.port: slot for slot in self.slots.values() if slot.spec.persistent}
+        by_name = {slot.spec.name: slot for slot in self.slots.values() if slot.spec.persistent}
+        saved = {s.name: s for s in self.cfg.servers}
+        matched: dict[str, Slot] = {}
+        claimed: set[str] = set()
+        specs = []
+        for row in raw:
+            name = str(row.get("name", ServerSpec.name))
+            slot = by_name.get(name) or by_port.get(int(row.get("port") or 0))
+            if slot and slot.key in claimed:
+                slot = None
+            old = slot.spec if slot else saved.get(name)
+            if old:
+                # Older panel builds omit the preset. A preset-only edit must not reset launch options.
+                if row.keys() <= {"name", "port", "bot_difficulty", "bots"}:
+                    row = {**asdict(old), **row}
+                else:
+                    row = {"bot_difficulty": old.bot_difficulty, "bots": old.bots, "mutators": old.mutators,
+                           **self._merge_playlist(old, row)}
+            spec = ServerSpec.from_dict(row, persistent=True)
+            self._place(spec, old)
+            specs.append(spec)
+            if slot:
+                matched[spec.name] = slot
+                claimed.add(slot.key)
         names = [s.name for s in specs]
         if len(set(names)) != len(names):
             raise ValueError("server names must be unique")
@@ -240,17 +366,6 @@ class Supervisor:
             raise ValueError(f"{len(specs)} servers exceed max_servers ({self.cfg.max_servers})")
         for spec in specs:
             self._validate_spec(spec)
-        by_port = {slot.port: slot for slot in self.slots.values() if slot.spec.persistent}
-        by_name = {slot.spec.name: slot for slot in self.slots.values() if slot.spec.persistent}
-        matched: dict[str, Slot] = {}
-        claimed: set[str] = set()
-        for spec in specs:
-            slot = by_name.get(spec.name)
-            if slot is None and spec.port and spec.port in by_port and by_port[spec.port].key not in claimed:
-                slot = by_port[spec.port]
-            if slot is not None and slot.key not in claimed:
-                matched[spec.name] = slot
-                claimed.add(slot.key)
         self.cfg.servers = specs
         config_mod.save_servers(self.cfg)
         for slot in list(self.slots.values()):
@@ -263,7 +378,7 @@ class Supervisor:
                 continue
             if asdict(spec) == asdict(slot.spec):
                 continue
-            if slot.state == "running" and self._can_hot_steer(slot, spec):
+            if self._can_hot_steer(slot, spec):
                 self._apply_hot_spec(slot, spec)
                 updated.append(spec.name)
                 logger.info(f"{spec.name}: updated rotation/intermission settings live (no restart)")
@@ -285,20 +400,28 @@ class Supervisor:
         slot = self.slots.get(str(key))
         if slot is None:
             raise ValueError("no such server")
-        merged = {**asdict(slot.spec), **(raw or {})}
+        raw = self._merge_playlist(slot.spec, raw or {})
+        merged = {**asdict(slot.spec), "shuffle": False, "match_mutators": [], **raw}
         # Remote control cannot rebind ports or turn persistent off.
         merged["port"] = slot.port
         if not allow_rename:
             merged["name"] = slot.spec.name
         new_spec = ServerSpec.from_dict(merged, persistent=slot.spec.persistent)
+        self._place(new_spec, slot.spec)
         new_spec.port = slot.port
         if new_spec.name != slot.spec.name and any(
             s.name == new_spec.name for s in self.cfg.servers if s.name != slot.spec.name
         ):
             raise ValueError(f"a server named '{new_spec.name}' already exists")
         self._validate_spec(new_spec)
+        if self._preset_only(slot, new_spec):
+            # Do not pin an automatically assigned port or touch an unchanged sibling in a bulk order.
+            new_spec.port = slot.spec.port
+            if new_spec.bot_difficulty == slot.spec.bot_difficulty:
+                return {"key": slot.key, "port": slot.port, "restarted": False, "updated": False,
+                        "server": slot.describe()}
         old_name = slot.spec.name
-        hot = slot.state == "running" and self._can_hot_steer(slot, new_spec)
+        hot = self._can_hot_steer(slot, new_spec)
         if slot.spec.persistent:
             self.cfg.servers = [new_spec if (s.name == old_name or (s.port and s.port == slot.port)) else s
                                 for s in self.cfg.servers]
@@ -325,7 +448,10 @@ class Supervisor:
         snap = slot.snapshot
         if not hard and slot.state == "running" and game is not None and snap.game_status in (2, 3):
             try:
+                mode = None if slot.spec.playlist else find_mode(slot.coming()[1])
                 async with slot.lock:
+                    if mode:    # there is no round end screen to write the next mode in
+                        await asyncio.to_thread(game.steer_rotation, None, None, mode.game_class, 0)
                     ok = await asyncio.to_thread(game.end_round_to_intermission)
                 if ok:
                     slot.steered_round = False
@@ -444,6 +570,43 @@ class Supervisor:
             logger.exception(f"{slot.spec.name}: poll error")
             self._failed(slot, repr(ex))
 
+    async def _combat_loop(self, slot: Slot) -> None:
+        """Sample LastHitBy / Health often enough to credit human-victim kills and headshots."""
+        ticks = 0
+        while not slot.stopping and slot.state == "running":
+            await asyncio.sleep(0.125)
+            game = slot.game
+            if game is None or not game.alive():
+                continue
+            ticks += 1
+            if ticks % 4 == 1:   # every half second: a forced loadout has to be there before the player's first spawn
+                await self._sync_mutators(slot, game)
+            status = slot.snapshot.game_status
+            if status not in (3, 4) and not slot.snapshot.match_has_begun:
+                continue
+            try:
+                rows = await asyncio.to_thread(game.read_combat)
+            except Exception:
+                continue
+            slot.combat.observe(rows)
+
+    @staticmethod
+    async def _sync_mutators(slot: Slot, game: GameProcess) -> None:
+        wanted = slot.mutators_now()
+        if not wanted and not slot.mutators_active and not slot.mutator_error:
+            return
+        try:
+            active = await asyncio.to_thread(game.apply_mutators, wanted)
+        except Exception as ex:   # a level change can pull an object away between two reads; the next pass gets it
+            if repr(ex) != slot.mutator_error:
+                slot.mutator_error = repr(ex)
+                logger.warning(f"{slot.spec.name}: mutators not applied: {ex!r}")
+            return
+        slot.mutator_error = ""
+        if active != slot.mutators_active:
+            slot.mutators_active = active
+            logger.info(f"{slot.spec.name}: mutators in effect: {', '.join(active) or 'none'}")
+
     def _failed(self, slot: Slot, error: str) -> None:
         slot.failures += 1
         slot.last_error = error
@@ -512,11 +675,19 @@ class Supervisor:
             raise
 
     async def _boot(self, slot: Slot) -> None:
-        spec = slot.spec
         while not self._stopping and not slot.stopping:
+            spec = slot.spec
             slot.state = "starting" if not slot.crashes else "restarting"
-            game = self.game_factory(Path(self.cfg.blr_exe), slot.port, launch_url(spec), self.cfg.args,
-                                     self.cfg.tick_rate, self.cfg.data_dir / "layout.json", self.cfg.login_host)
+            args = (Path(self.cfg.blr_exe), slot.port, launch_url(spec), self.cfg.args,
+                    self.cfg.tick_rate, self.cfg.data_dir / "layout.json", self.cfg.login_host)
+            try:
+                game = self.game_factory(*args, bot_difficulty=spec.bot_difficulty)
+            except TypeError as ex:
+                if "unexpected keyword argument 'bot_difficulty'" not in str(ex):
+                    raise
+                logger.warning(f"{spec.name}: older game runtime, using stock bots")
+                game = self.game_factory(*args)
+            slot.requested_bot_difficulty = spec.bot_difficulty
             slot.game = game
             playlist = f" playlist {spec.playlist}" if spec.playlist else ""
             logger.info(f"{spec.name}: booting FoxEntry ({spec.mode}), first map {spec.map}{playlist} "
@@ -531,6 +702,10 @@ class Supervisor:
                 else:
                     await self._boot_worker(game)
                 slot.state = "running"
+                slot.combat.reset()
+                slot.mutators_active, slot.mutator_error = [], ""
+                if slot.combat_task is None or slot.combat_task.done():
+                    slot.combat_task = asyncio.create_task(self._combat_loop(slot))
                 slot.instance, slot.epoch = uuid.uuid4().hex, 0
                 slot.booted = time.time()
                 slot.failures, slot.last_error, slot.kill_reason = 0, "", ""
@@ -539,6 +714,7 @@ class Supervisor:
                 slot.match_started, slot.match_reported, slot.players = time.time(), False, {}
                 slot.pending_map, slot.played_level = "", ""
                 slot.matches_started, slot.match_latched, slot.steered_round = 0, False, False
+                slot.entry_pending, slot.carried, slot.held_mutators, slot.match_mode = False, None, None, ""
                 slot.last_flow, slot.last_steer = (), ""
                 slot.countdown_since, slot.transition_warned, slot.last_transition = 0.0, False, ""
                 slot.intermission_until, slot.holding_travel = 0.0, False
@@ -589,6 +765,10 @@ class Supervisor:
         return True
 
     async def _stop_slot(self, slot: Slot, reason: str) -> None:
+        combat_task = slot.combat_task
+        if combat_task and not combat_task.done():
+            combat_task.cancel()
+            await asyncio.gather(combat_task, return_exceptions=True)
         game = slot.game
         if game:
             game.cancel()   # a boot or a job waiting in the poll gives up within a step instead of running out
@@ -662,6 +842,17 @@ class Supervisor:
                 if await asyncio.to_thread(game.relisten):
                     logger.info(f"{slot.spec.name}: map changed, listening again on udp {slot.port}")
                 snap = await asyncio.to_thread(game.snapshot)
+                # Only a fresh intermission snapshot is safe. Never change a running match, or
+                # mistake an end-of-round (e.g. Siege side swap) for a new match. Keep the last
+                # request separate from a stock fallback so a missing component isn't retried every poll.
+                difficulty = slot.spec.bot_difficulty
+                if snap.game_status == 1 and difficulty != slot.requested_bot_difficulty and not slot.stopping:
+                    slot.requested_bot_difficulty = difficulty
+                    try:
+                        actual = await asyncio.to_thread(game.set_bot_difficulty, difficulty)
+                        logger.info(f"{slot.spec.name}: bot difficulty requested={difficulty} active={actual}")
+                    except Exception as ex:
+                        logger.warning(f"{slot.spec.name}: cannot set bot difficulty to {difficulty}: {ex!r}")
                 if snap.game == "FoxGameMP_OS" and snap.level and snap.game_status == 2 and not snap.match_over:
                     if await asyncio.to_thread(game.ensure_onslaught_ready):
                         logger.info(f"{slot.spec.name}: Onslaught gs=2 fallback triggered on {snap.level}")
@@ -704,7 +895,7 @@ class Supervisor:
                                  "user_id": p.user_id, "name": p.name, "team": p.team,
                                  "instance": slot.instance, "epoch": slot.epoch})
             else:
-                tracked.state = p
+                tracked.state = replace(p, career=merge_career(tracked.state.career, p.career))
                 tracked.played = tracked.played or not p.spectator
         # A player who left leaves an inactive record with their final numbers: prefer it over the last live poll.
         final = {p.user_id: p for p in snap.inactive if p.user_id > 0}
@@ -724,6 +915,7 @@ class Supervisor:
                     bonus_gp=max(tracked.state.bonus_gp, record.bonus_gp),
                     suicides=max(tracked.state.suicides, record.suicides),
                     on_winning_team=tracked.state.on_winning_team or record.on_winning_team,
+                    career=merge_career(tracked.state.career, record.career),
                 )
         for player_id, tracked in slot.players.items():
             if tracked.left is None and player_id not in current:
@@ -821,24 +1013,34 @@ class Supervisor:
             # intermission wait time never inflates match duration.
             latch_now = time.time()
             slot.match_started = latch_now
+            # Someone who already left is the previous connection. Drop that record so it cannot
+            # be reported again after they rejoin under a new player id. A disconnect during this
+            # match sets `left` after the latch, so that player stays and is still paid.
+            slot.players = {pid: t for pid, t in slot.players.items() if t.left is None}
             for t in slot.players.values():
-                if t.left is None and t.joined < latch_now:
+                if t.joined < latch_now:
                     t.joined = latch_now
             wanted = slot.pending_map or spec.map
+            carried, slot.carried = slot.carried, None
             if spec.playlist:
                 logger.info(f"{spec.name}: playlist streamed {snap.level}")
             elif same_map(snap.level, wanted):
-                if slot.matches_started > 0:
+                if carried:
+                    slot.held_mutators = carried[2]
+                elif slot.matches_started > 0 and not slot.entry_pending:
                     spec.advance()
                     if spec.persistent:
                         self.cfg.servers = [spec if s.name == spec.name else s for s in self.cfg.servers]
                         config_mod.save_servers(self.cfg)
                     logger.info(f"{spec.name}: rotation now {spec.map} {spec.mode}")
+                if not carried:
+                    slot.entry_pending, slot.held_mutators = False, None
+                slot.match_mode = carried[1] if carried else spec.mode
                 slot.matches_started += 1
-                logger.info(f"{spec.name}: match map {snap.level} ({spec.mode}), world {snap.map}")
+                logger.info(f"{spec.name}: match map {snap.level} ({slot.match_mode}), world {snap.map}")
             else:
                 logger.warning(f"{spec.name}: streamed {snap.level}, wanted {wanted}; rotation not advanced")
-        if snap.game_status == 4:
+        if snap.game_status in (1, 4):      # a reset match is back in the intermission before a poll sees the round end
             slot.match_latched = False
         if snap.game_status == 1 and snap.countdown_started:
             if slot.countdown_since <= 0:
@@ -856,15 +1058,12 @@ class Supervisor:
                 slot.transition_warned = False
         note = ""
         if snap.game_status == 4 and not spec.playlist and not slot.steered_round:
-            mode = find_mode(spec.mode_after(1))
+            mode = find_mode(slot.coming()[1])
             note = await asyncio.to_thread(game.steer_rotation, None, None,
                                            mode.game_class if mode else None, 0)
             slot.steered_round = True
         elif snap.game_status == 1 and not snap.countdown_started and not spec.playlist:
-            if slot.matches_started == 0:
-                target, nxt = spec.map, spec.map_after(1)
-            else:
-                target, nxt = spec.map_after(1), spec.map_after(2)
+            target, nxt = slot.coming(1)[0], slot.coming(2)[0]
             slot.pending_map = target
             note = await asyncio.to_thread(game.steer_rotation, target, nxt, None, int(spec.min_players or 0))
         elif snap.game_status == 1 and spec.min_players and not snap.countdown_started:
@@ -885,9 +1084,13 @@ class Supervisor:
             if started >= now:
                 started = now - max(1, snap.elapsed or 1)
             players = []
+            best_at: dict[int, int] = {}
             for t in slot.players.values():
                 p = t.state
                 if p.user_id <= 0 or not t.played:   # bots, guests, and people who only ever watched
+                    continue
+                # Left at or before this match began: the previous connection, not this match.
+                if t.left is not None and t.left <= started:
                     continue
                 seconds = int((t.left or now) - max(t.joined, started))
                 if snap.elapsed > 0 and t.left is None and seconds <= 0:
@@ -905,7 +1108,7 @@ class Supervisor:
                         placement = "3rd"
                     elif snap.first_place_id >= 0:
                         placement = "other"
-                players.append({
+                row = {
                     "user_id": p.user_id, "name": p.name, "team": p.team,
                     "kills": p.kills, "deaths": p.deaths, "assists": p.assists, "suicides": p.suicides,
                     "score": p.score, "seconds": max(0, seconds), "seconds_alive": max(0, seconds),
@@ -913,17 +1116,38 @@ class Supervisor:
                     "round_xp": p.round_xp, "end_xp": p.end_xp, "bonus_xp": p.bonus_xp,
                     "game_gp": p.game_gp, "bonus_gp": p.bonus_gp,
                     "counters": {"Kill": p.kills, "Assist": p.assists},
-                })
+                }
+                career = dict(p.career or {})
+                career.update(slot.combat.for_user(p.user_id))
+                if career:
+                    row["career"] = career
+                    if career.get("headshots"):
+                        row["headshots"] = career["headshots"]
+                    fired = career.get("roundsfired") or career.get("fired") or 0
+                    hits = career.get("roundshit") or career.get("hits") or 0
+                    if fired:
+                        row["fired"] = fired
+                    if hits:
+                        row["hits"] = hits
+                # Same account twice (ghost record plus the live session): keep the longer one.
+                # Do not add the two rows together.
+                previous = best_at.get(p.user_id)
+                if previous is None:
+                    best_at[p.user_id] = len(players)
+                    players.append(row)
+                elif (row["seconds"], row["round_xp"]) > (players[previous]["seconds"], players[previous]["round_xp"]):
+                    players[previous] = row
             played = slot.played_level or snap.level or snap.map
             logger.info(f"{slot.spec.name}: match over on {played}, {len(players)} player(s), "
                         f"winner team {snap.winner_team}")
             # The Main Server issued match_id. A node-made id is not paid.
             if slot.match_id:
                 await self.emit({"type": "match_end", "match_uid": slot.match_id, "key": slot.key,
-                             "instance": slot.instance, "epoch": slot.epoch, "name": slot.spec.name, "map": played, "mode": slot.spec.mode,
+                             "instance": slot.instance, "epoch": slot.epoch, "name": slot.spec.name, "map": played, "mode": slot.match_mode or slot.spec.mode,
                              "started": started, "ended": now, "elapsed": max(0, snap.elapsed),
                              "winner": snap.winner_team, "players": players})
         slot.match_reported = True
+        slot.combat.reset()
         if aborted or snapshot is None:
             slot.epoch += 1   # a new match begins: the Main Server records its participants separately
             slot.match_id, slot.match_requested = "", False
@@ -934,7 +1158,7 @@ class Supervisor:
                 if t.left is None:
                     fresh = replace(t.state, kills=0, deaths=0, assists=0, score=0,
                                     round_xp=0, end_xp=0, bonus_xp=0, game_gp=0, bonus_gp=0,
-                                    suicides=0, on_winning_team=False)
+                                    suicides=0, on_winning_team=False, career={})
                     kept[u] = Tracked(fresh, joined=roll_now, played=not fresh.spectator)
             slot.players = kept
             for player_id, t in kept.items():

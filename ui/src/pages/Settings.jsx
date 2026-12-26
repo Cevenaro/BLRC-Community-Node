@@ -22,6 +22,7 @@ export default function Settings() {
         port_end: d.port_end ?? 7790,
         tier: d.tier || 'community',
         remote_control: !!d.remote_control,
+        turn: d.turn || { enabled: false, running: false, port: 3478, relay_begin: 49152, relay_end: 49216, error: '' },
       });
     }).catch((e) => setMsg({ tone: 'red', text: errMsg(e) }));
   }, []);
@@ -54,7 +55,9 @@ export default function Settings() {
         port_start: d.port_start,
         port_end: d.port_end,
       }));
-      setMsg({ tone: 'green', text: 'Node identity, Main Server URL, and capacity saved to config.toml.' });
+      setMsg(d.identity_error
+        ? { tone: 'amber', text: `Main Server did not accept the change (${d.identity_error}). This node keeps the values stored there.` }
+        : { tone: 'green', text: 'Node identity, Main Server URL, and capacity saved to config.toml.' });
     } catch (err) {
       setMsg({ tone: 'red', text: errMsg(err) });
     } finally {
@@ -78,6 +81,33 @@ export default function Settings() {
       });
     } catch (err) {
       set('remote_control', prev);
+      setMsg({ tone: 'red', text: errMsg(err) });
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const saveTurn = async (enabled) => {
+    const prev = form.turn;
+    set('turn', { ...prev, enabled, error: '' });
+    setBusy('turn');
+    setMsg(null);
+    try {
+      const d = await api.put('/settings', { turn_enabled: enabled });
+      set('turn', d.turn);
+      const relay = d.turn || {};
+      if (relay.error) {
+        setMsg({ tone: 'red', text: relay.error });
+      } else if (relay.running) {
+        setMsg({
+          tone: 'green',
+          text: `Relay is up on UDP ${relay.port}, forwarding ${relay.relay_begin}–${relay.relay_end}. Players reach it through ${relay.public_host || 'the public host'}.`,
+        });
+      } else {
+        setMsg({ tone: 'sky', text: 'Player-match relay is off. Dedicated servers are unchanged.' });
+      }
+    } catch (err) {
+      set('turn', prev);
       setMsg({ tone: 'red', text: errMsg(err) });
     } finally {
       setBusy('');
@@ -160,8 +190,24 @@ export default function Settings() {
             </form>
             <p className="mt-3 flex items-center gap-1.5 text-xs text-slate-500">
               <Server size={13} />
-              Running game servers stay online when you save. Name or public-host updates reach Main Server on the next link handshake.
+              Running game servers stay online when you save. Name, region and public host are shared with Main Server: an edit here or there updates both.
             </p>
+          </Card>
+
+          <Card title="Player-match relay">
+            <Toggle
+              checked={!!form.turn.enabled}
+              disabled={!!busy}
+              onChange={saveTurn}
+              label="Relay player-hosted matches from this node"
+            />
+            <p className="mt-2.5 text-xs text-slate-400">
+              Off until you turn it on. Dedicated games stay up. The relay listens on UDP {form.turn.port} and carries matches on UDP {form.turn.relay_begin}–{form.turn.relay_end}. Those ports have to be reachable on {form.turn.public_host || 'the public host'}.
+            </p>
+            {form.turn.running && (
+              <p className="mt-2 text-xs text-emerald-400">Listening on UDP {form.turn.port}.</p>
+            )}
+            {form.turn.error && <p className="mt-2 text-xs text-red-400">{form.turn.error}</p>}
           </Card>
 
           <Card title="Main Server remote control (opt-in)">

@@ -8,6 +8,7 @@ hook on GEngine->Tick that runs small jobs on the game thread.
 from __future__ import annotations
 
 import contextlib
+import logging
 import struct
 import threading
 import time
@@ -83,6 +84,10 @@ CAVE, NULL_DEVICE, JOB, JOB_DATA = 0x100, 0x200, 0x1000, 0x1800
 BLOCK_SIZE = 0x10000
 CODE_CAPACITY = JOB_DATA - JOB          # 0x800 bytes of job code before the job data
 DATA_CAPACITY = BLOCK_SIZE - JOB_DATA   # 0xE800 bytes of job data before the end of the block
+# Optional dedicated bot tick: private pages beyond the mailbox (code, two for the state, trace), never used for normal
+# engine jobs.
+BOT_ENABLED, BOT_TICK, BOT_STATE = 0x10, BLOCK_SIZE, 2 * BLOCK_SIZE
+BOT_LOG, BOT_END = 4 * BLOCK_SIZE, 5 * BLOCK_SIZE
 
 
 def _p(v: int) -> bytes:
@@ -126,12 +131,20 @@ class Engine:
             for address, _, room in REGION_HOSTS:
                 self.proc.write(address, login_host.encode("utf-16-le").ljust((room + 1) * 2, b"\0"))
 
-    def install_hook(self, tick_rate: int) -> None:
+    def install_hook(self, tick_rate: int, *, bots: bool = False) -> None:
         if self.proc.read(TICK_SITE, 6) != TICK_SITE_ORIGINAL:
             raise RuntimeError("tick site already patched")
-        b = self.base = self.proc.alloc(BLOCK_SIZE)
+        try:
+            b = self.base = self.proc.alloc(BOT_END if bots else BLOCK_SIZE)
+        except OSError:
+            if not bots:
+                raise
+            logging.getLogger("blr_node").warning("Better Bots tick allocation failed; using stock")
+            bots = False
+            b = self.base = self.proc.alloc(BLOCK_SIZE)
+        self.bot_slot = bots
         self.proc.write(b, struct.pack("<4I", 0, 0, 0, 1000 // tick_rate if tick_rate > 0 else 0))
-        self.proc.write(b + CAVE, self._cave(b))
+        self.proc.write(b + CAVE, self._cave(b, bots))
         stubs = b + NULL_DEVICE + 0x40  # FOutputDevice: dtor(ret 4), Serialize(ret 8), Flush/TearDown(ret)
         self.proc.write(stubs, bytes.fromhex("c20400c20800c3"))
         vtable = b + NULL_DEVICE + 0x20
@@ -140,7 +153,7 @@ class Engine:
         self.proc.write(TICK_SITE, b"\xb8" + _p(b + CAVE) + b"\x90")  # mov eax, cave; nop -> call eax
 
     @staticmethod
-    def _cave(b: int) -> bytes:
+    def _cave(b: int, bots: bool = False) -> bytes:
         """Runs at every GEngine->Tick with ecx = GEngine and the DeltaSeconds argument on the stack:
         frame limiter (timeGetTime/Sleep to PERIOD_MS), then the mailbox job, then a jump to the real Tick."""
         limiter = (
@@ -157,7 +170,14 @@ class Engine:
             + b"\xc7\x05" + _p(b + MAILBOX) + _p(0) + b"\x61")           # mov [mailbox],0; popad
         tail = (b"\xff\x05" + _p(b + TICKS)                              # inc [ticks]
                 + b"\x8b\x11\xff\xa2" + _p(GENGINE_TICK_SLOT))           # mov edx,[ecx]; jmp [edx+0x134]
-        return limiter + job + tail
+        ai = b""
+        if bots:
+            # Game thread, between frames. The dedicated tick has its own state, no mailbox/data overlap.
+            tick = (b"\x60\x68" + _p(b + BOT_STATE)                       # pushad; push BotState*
+                    + b"\xb8" + _p(b + BOT_TICK) + b"\xff\xd0"           # BetterBotsTick(state)
+                    + b"\x83\xc4\x04\x61")                               # pop arg; popad
+            ai = b"\x83\x3d" + _p(b + BOT_ENABLED) + b"\x00\x74" + bytes([len(tick)]) + tick
+        return limiter + job + ai + tail
 
     # state
     def ticks(self) -> int:

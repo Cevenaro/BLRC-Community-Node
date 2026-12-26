@@ -1,6 +1,9 @@
 import { useMemo, useState } from 'react';
 import { ArrowDown, ArrowUp, Check, Pin, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { Button, Field, Input, Pill, Segmented, Select, Toggle, cx } from './ui';
+import MutatorSettings from './MutatorSettings';
+
+const MAX_MATCHES = 16;
 
 function normalizeCatalog(raw) {
   const rawMaps = raw?.map_catalog || raw?.maps || [];
@@ -42,6 +45,9 @@ function isMapCompatible(mapObj, modeVal) {
   return mapObj.supported_modes.includes(modeVal);
 }
 
+/** A form without per-match settings. A node that is too old for them does not have the fields at all. */
+const plainRotation = (form) => (form.shuffle === undefined ? {} : { shuffle: false, match_mutators: [] });
+
 const PLAYLIST_BOOT_HINTS = {
   Siege: { map: 'Nuken', mode: 'PL' },
   Netwar: { map: 'OffShore', mode: 'EOTS' },
@@ -71,6 +77,7 @@ export function normalizeRotationSpec(form, rawCatalog) {
     }
     return {
       ...form,
+      ...plainRotation(form),
       playlist,
       map: m0,
       mode: g0,
@@ -83,7 +90,8 @@ export function normalizeRotationSpec(form, rawCatalog) {
 
   // Unique single-mode vs paired queue
   const uniqueModes = [...new Set(modes)];
-  if (uniqueModes.length <= 1) {
+  const paired = maps.length > 1 && maps.length === modes.length;
+  if (uniqueModes.length <= 1 && !paired) {
     const g0 = uniqueModes[0] || form.mode || 'TDM';
     let validMaps = maps.filter((m) => isMapCompatible(findMapObj(m), g0));
     if (!validMaps.length) {
@@ -93,6 +101,7 @@ export function normalizeRotationSpec(form, rawCatalog) {
     const pinned = validMaps.includes(form.map) ? form.map : validMaps[0];
     return {
       ...form,
+      ...plainRotation(form),
       playlist: '',
       maps: validMaps,
       modes: [g0],
@@ -104,7 +113,7 @@ export function normalizeRotationSpec(form, rawCatalog) {
   }
 
   // Paired queue: ensure equal length and valid pairs
-  const len = Math.min(16, Math.max(maps.length, modes.length));
+  const len = Math.min(MAX_MATCHES, Math.max(maps.length, modes.length));
   const qMaps = [];
   const qModes = [];
   for (let i = 0; i < len; i += 1) {
@@ -120,6 +129,9 @@ export function normalizeRotationSpec(form, rawCatalog) {
   const activeIdx = Math.min(Math.max(0, Number(form.map_index ?? 0)), qMaps.length - 1);
   return {
     ...form,
+    ...(form.shuffle !== undefined && {
+      shuffle: form.shuffle, match_mutators: form.match_mutators?.length === len ? form.match_mutators : [],
+    }),
     playlist: '',
     maps: qMaps,
     modes: qModes,
@@ -131,7 +143,8 @@ export function normalizeRotationSpec(form, rawCatalog) {
   };
 }
 
-export default function RotationBuilder({ form, onChange, catalog: rawCatalog, disabled = false, compact = false }) {
+/** `library`: controls for saved playlists, shown above the matches of a custom playlist. */
+export default function RotationBuilder({ form, onChange, catalog: rawCatalog, disabled = false, compact = false, library = null }) {
   const cat = useMemo(() => normalizeCatalog(rawCatalog), [rawCatalog]);
   const byPkg = useMemo(
     () => Object.fromEntries(cat.maps.map((m) => [m.package.toLowerCase(), m])),
@@ -148,6 +161,7 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
   ));
 
   const patch = (updates) => onChange({ ...form, ...updates });
+  const perMatch = form.shuffle !== undefined;
 
   const activeSingleMode = (form.modes?.[0] || form.mode || 'TDM');
   const currentModeMeta = cat.modes.find((g) => g.value === activeSingleMode) || cat.modes[0];
@@ -182,7 +196,7 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
     } else if (nextTab === 'queue') {
       const srcMaps = form.maps?.length ? form.maps : [form.map || 'HeloDeck'];
       const srcModes = form.modes?.length ? form.modes : [form.mode || 'TDM'];
-      const len = Math.min(16, Math.max(srcMaps.length, srcModes.length, 2));
+      const len = Math.min(MAX_MATCHES, Math.max(srcMaps.length, srcModes.length, 2));
       const qMaps = [];
       const qModes = [];
       for (let i = 0; i < len; i += 1) {
@@ -278,6 +292,7 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
     if (preset.kind === 'queue') {
       setTab('queue');
       patch({
+        ...plainRotation(form),
         playlist: '',
         maps: [...preset.maps],
         modes: [...preset.modes],
@@ -309,7 +324,7 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
     }
   };
 
-  // Mixed queue helpers
+  // Custom playlist helpers
   const queueSteps = useMemo(() => {
     const mList = form.maps?.length ? form.maps : [form.map || 'HeloDeck'];
     const gList = form.modes?.length ? form.modes : [form.mode || 'TDM'];
@@ -317,14 +332,15 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
     return Array.from({ length: len }, (_, i) => ({
       map: mList[i % mList.length],
       mode: gList[i % gList.length],
+      mutators: form.match_mutators?.[i] ?? null,
     }));
-  }, [form.maps, form.modes, form.map, form.mode]);
+  }, [form.maps, form.modes, form.map, form.mode, form.match_mutators]);
 
-  const activeStepIndex = Math.min(Math.max(0, Number(form.map_index ?? 0)), Math.max(0, queueSteps.length - 1));
-
-  const commitQueue = (steps, nextIdx = activeStepIndex) => {
-    const idx = Math.min(Math.max(0, nextIdx), steps.length - 1);
+  // The node decides where a running playlist is, so the form always names the first match.
+  const commitQueue = (steps) => {
+    const idx = 0;
     patch({
+      ...(perMatch && { match_mutators: steps.some((s) => s.mutators) ? steps.map((s) => s.mutators) : [] }),
       playlist: '',
       maps: steps.map((s) => s.map),
       modes: steps.map((s) => s.mode),
@@ -344,7 +360,7 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
         const validMap = isMapCompatible(findMapObj(s.map), val)
           ? s.map
           : ((compat.find((m) => !m.filtered) || compat[0])?.package || s.map);
-        return { mode: val, map: validMap };
+        return { ...s, mode: val, map: validMap };
       }
       return { ...s, [key]: val };
     });
@@ -356,22 +372,20 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
     if (target < 0 || target >= queueSteps.length) return;
     const next = [...queueSteps];
     [next[idx], next[target]] = [next[target], next[idx]];
-    const nextActive = activeStepIndex === idx ? target : (activeStepIndex === target ? idx : activeStepIndex);
-    commitQueue(next, nextActive);
+    commitQueue(next);
   };
 
   const addQueueRow = () => {
-    if (queueSteps.length >= 16) return;
+    if (queueSteps.length >= MAX_MATCHES) return;
     const last = queueSteps[queueSteps.length - 1] || { mode: 'TDM', map: 'HeloDeck' };
     const compat = cat.maps.filter((m) => isMapCompatible(m, last.mode) && !m.filtered);
     const nextMap = compat.find((m) => m.package !== last.map)?.package || compat[0]?.package || last.map;
-    commitQueue([...queueSteps, { mode: last.mode, map: nextMap }]);
+    commitQueue([...queueSteps, { mode: last.mode, map: nextMap, mutators: null }]);
   };
 
   const removeQueueRow = (idx) => {
-    if (queueSteps.length <= 1) return;
-    const next = queueSteps.filter((_, i) => i !== idx);
-    commitQueue(next, activeStepIndex >= next.length ? next.length - 1 : activeStepIndex);
+    if (queueSteps.length <= 2) return;
+    commitQueue(queueSteps.filter((_, i) => i !== idx));
   };
 
   return (
@@ -403,7 +417,7 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
           onChange={switchTab}
           options={[
             { value: 'single', label: 'Single gametype' },
-            { value: 'queue', label: `Mixed queue (${tab === 'queue' ? queueSteps.length : 'pairs'})` },
+            { value: 'queue', label: tab === 'queue' ? `Custom playlist (${queueSteps.length})` : 'Custom playlist' },
             { value: 'playlist', label: 'Engine playlist' },
           ]}
         />
@@ -412,7 +426,7 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
             checked={form.repeat_maps !== false}
             disabled={disabled}
             onChange={(v) => patch({ repeat_maps: v, repeat_modes: v })}
-            label={tab === 'queue' ? 'Loop queue' : 'Loop map rotation'}
+            label={tab === 'queue' ? 'Loop playlist' : 'Loop map rotation'}
           />
         )}
       </div>
@@ -500,7 +514,7 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
               </div>
             </div>
 
-            <div className="grid max-h-56 grid-cols-2 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-3">
+            <div className="grid max-h-56 grid-cols-2 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-3 xl:max-h-none">
               {visibleCompatibleMaps.map((m) => {
                 const selected = (form.maps || []).includes(m.package);
                 const isNext = selected && form.map === m.package;
@@ -563,37 +577,32 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
 
       {tab === 'queue' && (
         <div className="space-y-2">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Ordered (Gametype + Compatible Map) pairs — up to 16 steps shown in the in-game Server Browser.</span>
-            <Button size="sm" icon={Plus} disabled={disabled || queueSteps.length >= 16} onClick={addQueueRow}>
-              Add step
+          {perMatch && library}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+            {perMatch ? (
+              <Segmented
+                value={form.shuffle ? 'shuffle' : 'order'}
+                onChange={(v) => !disabled && patch({ shuffle: v === 'shuffle' })}
+                options={[{ value: 'order', label: 'In order' }, { value: 'shuffle', label: 'Shuffle' }]}
+              />
+            ) : <span>Shuffle and mutators per match need a newer blr-node.</span>}
+            <Button size="sm" icon={Plus} disabled={disabled || queueSteps.length >= MAX_MATCHES} onClick={addQueueRow}>
+              Add match
             </Button>
           </div>
-          <div className="max-h-60 space-y-1.5 overflow-y-auto pr-1">
+          <p className="text-[11px] text-slate-500">
+            {form.shuffle ? 'Every match plays once, then the list is shuffled again. ' : ''}
+            Up to {MAX_MATCHES} matches. A changed list starts from the beginning after the current match.
+          </p>
+          <div className={cx('max-h-96 space-y-1.5 overflow-y-auto pr-1', !compact && 'xl:max-h-none')}>
             {queueSteps.map((step, idx) => {
               const rowCompatMaps = cat.maps.filter((m) => isMapCompatible(m, step.mode));
-              const isNext = idx === activeStepIndex;
               return (
-                <div
-                  key={idx}
-                  className={cx(
-                    'grid grid-cols-[auto_1fr_1fr_auto] items-center gap-2 rounded-lg border p-2 text-xs',
-                    isNext ? 'border-emerald-500/50 bg-emerald-500/10' : 'border-slate-800 bg-slate-900/60',
-                  )}
-                >
-                  <button
-                    type="button"
-                    disabled={disabled}
-                    onClick={() => commitQueue(queueSteps, idx)}
-                    title="Set as current / next step"
-                    className={cx(
-                      'rounded px-2 py-1 font-mono text-[11px] font-semibold',
-                      isNext ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-400 hover:text-white',
-                    )}
-                  >
-                    {isNext ? `#${idx + 1} Next` : `#${idx + 1}`}
-                  </button>
+                <div key={idx} className="@container rounded-lg border border-slate-800 bg-slate-900/60 p-2 text-xs">
+                <div className={cx('grid grid-cols-[auto_1fr_1fr_auto] items-center gap-2', perMatch && '@xl:grid-cols-[auto_1fr_1fr_10rem_auto]')}>
+                  <span className="rounded bg-slate-800 px-2 py-1 font-mono text-[11px] font-semibold text-slate-400">#{idx + 1}</span>
                   <Select
+                    aria-label={`Gametype of match ${idx + 1}`}
                     disabled={disabled}
                     value={step.mode}
                     onChange={(e) => updateQueueRow(idx, 'mode', e.target.value)}
@@ -604,6 +613,7 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
                     ))}
                   </Select>
                   <Select
+                    aria-label={`Map of match ${idx + 1}`}
                     disabled={disabled}
                     value={step.map}
                     onChange={(e) => updateQueueRow(idx, 'map', e.target.value)}
@@ -615,6 +625,18 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
                       </option>
                     ))}
                   </Select>
+                  {perMatch && (
+                    <Select
+                      aria-label={`Mutators of match ${idx + 1}`}
+                      disabled={disabled}
+                      value={step.mutators ? 'own' : 'lobby'}
+                      onChange={(e) => updateQueueRow(idx, 'mutators', e.target.value === 'own' ? {} : null)}
+                      className="order-last col-span-full py-1.5 text-xs @xl:order-none @xl:col-span-1"
+                    >
+                      <option value="lobby">Lobby mutators</option>
+                      <option value="own">Own mutators</option>
+                    </Select>
+                  )}
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
@@ -636,14 +658,20 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
                     </button>
                     <button
                       type="button"
-                      disabled={disabled || queueSteps.length <= 1}
+                      disabled={disabled || queueSteps.length <= 2}
                       onClick={() => removeQueueRow(idx)}
                       className="rounded p-1 text-red-400 hover:bg-red-500/15 disabled:opacity-30"
-                      title="Remove step"
+                      title="Remove match"
                     >
                       <Trash2 size={13} />
                     </button>
                   </div>
+                </div>
+                {step.mutators && (
+                  <div className="mt-2">
+                    <MutatorSettings value={step.mutators} disabled={disabled} onChange={(v) => updateQueueRow(idx, 'mutators', v)} />
+                  </div>
+                )}
                 </div>
               );
             })}

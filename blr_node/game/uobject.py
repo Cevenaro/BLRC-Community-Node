@@ -11,6 +11,7 @@ import struct
 from pathlib import Path
 
 from .engine import GNAMES, GOBJECTS
+from .mutators import PROPERTIES as MUTATOR_PROPERTIES
 from .win32 import Process
 
 OUTER, NAME, CLASS = 0x28, 0x2C, 0x34
@@ -48,6 +49,22 @@ PROPERTIES = [
     ("FoxPRI", "TotalKills", False),
     ("FoxPRI", "TotalDeaths", False),
     ("FoxPRI", "Suicides", False),
+    ("FoxPRI", "PlayerStatsManager", False),
+    ("FoxPRI", "WeaponUsageStats", False),
+    ("FoxPRI", "GameTypeStats", False),
+    ("FoxPRI", "DepotUsageStats", False),
+    ("FoxPRI", "KillStreak", False),
+    ("FoxPRI", "NumFlagCaptures", False),
+    ("FoxPRI", "NumPointCaptures", False),
+    ("FoxPRI", "NumGameCaptures", False),
+    ("FoxPRI", "NumGamesTagCollected", False),
+    ("ZeStatsManager", "StatsArray", False),
+    ("OnlineStatsWrite", "Properties", False),
+    ("OnlineStatsWrite", "StatNameToStatIdMapping", False),
+    ("ZeOnlineStatsWrite", "bIsActive", False),
+    ("FoxOnlineStatsWriteWeaponUse", "WeaponClass", False),
+    ("FoxOnlineStatsWriteGameTypeBase", "GameTypeName", False),
+    ("FoxWeapon", "ShortName", False),
     ("FoxGRI", "FirstPlaceID", False),
     ("FoxGRI", "SecondPlaceID", False),
     ("FoxGRI", "ThirdPlaceID", False),
@@ -55,6 +72,11 @@ PROPERTIES = [
     ("FoxGRI", "AntiCheatDisabledXPModifier", False),
     ("FoxGameMP_TDM", "WinningTeamIndex", False),
     ("Actor", "Owner", True),
+    ("Controller", "Pawn", False),
+    ("Pawn", "Health", False),
+    ("Pawn", "LastHitBy", False),
+    ("GamePawn", "bLastHitWasHeadShot", False),
+    ("FoxPawn", "MyFoxWeapon", False),
     # Client connections. A finished match's scoreboard can mark every PRI inactive while the player is
     # still connected; reloading then ("Match has ended") dumps them to the lobby.
     ("NetDriver", "ClientConnections", False),
@@ -77,6 +99,7 @@ PROPERTIES = [
     ("FoxIntermission", "PlayerWaitTimer", False),
     ("FoxIntermission", "bMatchCountdownStarted", False),
     ("Actor", "bNetDirty", False),
+    *((owner, prop, False) for owner, prop in MUTATOR_PROPERTIES),
 ]
 FUNCTIONS = [
     "RefreshDLC",

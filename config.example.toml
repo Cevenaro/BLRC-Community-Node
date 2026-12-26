@@ -26,6 +26,15 @@ boot_timeout = 180              # Seconds allowed for DLC mount and initial FoxE
 data_source = "shim"            # Local join-ticket shim on 127.0.0.1:9000-9003 (no game account needed)
 poll = 2.0                      # Seconds between memory state polls
 
+[turn]                          # STUN/TURN for player-hosted matches. The panel Settings page switches this.
+enabled = false                 # true only when public_host is reachable and these UDP ports are forwarded
+bind = "0.0.0.0"
+port = 3478                     # not 7777-7790 and not 8999
+relay_begin = 49152
+relay_end = 49216
+max_allocations = 32            # cap so relay traffic does not starve dedicated games
+max_peers = 8
+
 [panel]                         # Local owner management web UI (keep on LAN/localhost; do NOT port-forward 5176 to the public internet)
 host = "0.0.0.0"
 port = 5176

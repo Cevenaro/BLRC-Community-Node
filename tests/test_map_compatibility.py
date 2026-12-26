@@ -1,4 +1,4 @@
-"""Tests for verified 24-map x 13-gamemode compatibility, presets, paired queues, and legacy self-healing."""
+"""Tests for verified 31-map x 13-gamemode compatibility, presets, paired queues, and legacy self-healing."""
 import unittest
 
 from blr_node.catalog import (
@@ -16,11 +16,14 @@ from blr_node.config import ServerSpec
 
 class MapCompatibilityTests(unittest.TestCase):
     def test_all_catalog_maps_and_modes_covered(self):
-        self.assertEqual(len(MAPS), 24)
+        self.assertEqual(len(MAPS), 31)
         self.assertEqual(len(MODES), 13)
         payload = catalog_payload()
-        self.assertEqual(len(payload["maps"]), 24)
+        self.assertEqual(len(payload["maps"]), 31)
         self.assertEqual(len(payload["modes"]), 13)
+        self.assertEqual([m.package for m in MAPS[24:]], [
+            "Outpost", "Convoy", "Rig", "Crashsite", "DeathMetal", "Lockdown", "Terminus",
+        ])
 
     def test_strict_objective_tiers(self):
         # NetWar (EOTS) only on OffShore and Containment
@@ -35,16 +38,28 @@ class MapCompatibilityTests(unittest.TestCase):
         self.assertFalse(is_compatible("Nuken", "TDM"))
         self.assertFalse(is_compatible("HeloDeck", "PL"))
 
-        # Onslaught (OS) only on Centre and Shelter
+        # Onslaught (OS) on Centre, Shelter, and the ported co-op maps
         os_maps = [m.package for m in compatible_maps_for_mode("OS")]
-        self.assertEqual(os_maps, ["Centre", "Shelter"])
+        self.assertEqual(os_maps, ["Centre", "Shelter", "DeathMetal", "Lockdown", "Terminus"])
         self.assertFalse(is_compatible("Centre", "DM"))
         self.assertFalse(is_compatible("Metro", "OS"))
+        self.assertFalse(is_compatible("DeathMetal", "TDM"))
 
         # COMP_Nuken lacks COMP_Nuken_SND.upk
         self.assertTrue(is_compatible("COMP_Nuken", "CTF"))
         self.assertTrue(is_compatible("COMP_Nuken", "CP"))
         self.assertFalse(is_compatible("COMP_Nuken", "SND"))
+
+        # Ported Maps302 sublevels
+        self.assertTrue(is_compatible("Outpost", "SND"))
+        self.assertFalse(is_compatible("Outpost", "TKOTH"))
+        self.assertTrue(is_compatible("Convoy", "TKOTH"))
+        self.assertTrue(is_compatible("Convoy", "SND"))
+        self.assertTrue(is_compatible("Rig", "CTF"))
+        self.assertFalse(is_compatible("Rig", "SND"))
+        self.assertTrue(is_compatible("Crashsite", "TKOTH"))
+        self.assertFalse(is_compatible("Crashsite", "CTF"))
+        self.assertFalse(is_compatible("Crashsite", "SND"))
 
     def test_all_presets_pass_validation(self):
         self.assertGreaterEqual(len(ROTATION_PRESETS), 10)

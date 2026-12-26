@@ -3,15 +3,27 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import tomllib
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+
+from . import mutators
 
 # Longest host the client's region table has room for (see game/engine.py REGION_HOSTS); kept here so loading a
 # config does not import the Windows-only game package.
 MAX_LOGIN_HOST = 25
 # Default Main Server WebSocket API.
 DEFAULT_MAIN = "ws://127.0.0.1:9010/node"
+BOT_DIFFICULTIES = ("stock", "easy", "normal", "hard", "veteran")
+
+
+def validate_bot_difficulty(value: str) -> None:
+    if value not in BOT_DIFFICULTIES:
+        raise ValueError(f"bot_difficulty must be one of: {', '.join(BOT_DIFFICULTIES)}")
+
+
+MAX_PLAYLIST = 16
 
 
 @dataclass
@@ -43,6 +55,18 @@ class ServerSpec:
     # `?Playlist=` and the game's own cycle chooses the maps. 0 leaves FoxIntermission's minimum (2 humans).
     playlist: str = ""
     min_players: int = 0
+    bot_difficulty: str = "hard"  # Dedicated bot preset, not the native game/Onslaught difficulty.
+    mutators: dict = field(default_factory=dict)  # Rule changes of this lobby, see mutators.py. {}: a normal server.
+    # A playlist is a rotation with one map and one mode per match. match_mutators then has an entry per match: None
+    # for the lobby's own mutators, or the set of that match. With shuffle every match plays once in a random order,
+    # then the list is shuffled again. `upcoming` is that order from the next match on, saved so that a restart keeps it.
+    match_mutators: list = field(default_factory=list)
+    shuffle: bool = False
+    upcoming: list = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        validate_bot_difficulty(self.bot_difficulty)
+        self.mutators = mutators.clean(self.mutators)
 
     @staticmethod
     def _names(value) -> list[str]:
@@ -57,7 +81,7 @@ class ServerSpec:
         known = {f.name for f in fields(cls)}
         values = {}
         for key, value in raw.items():
-            if key not in known or key in ("maps", "modes", "persistent"):
+            if key not in known or key in ("maps", "modes", "persistent", "mutators", "match_mutators", "upcoming"):
                 continue
             sample = getattr(cls, key)
             if isinstance(sample, bool):
@@ -66,7 +90,7 @@ class ServerSpec:
                 values[key] = int(value or 0)
             else:
                 values[key] = str(value)
-        spec = cls(**values)
+        spec = cls(**values, mutators=raw.get("mutators") or {})
         spec.maps = cls._names(raw.get("maps")) or [spec.map]
         spec.modes = cls._names(raw.get("modes")) or [spec.mode]
         spec.repeat_maps = bool(raw.get("repeat_maps", True))
@@ -76,7 +100,80 @@ class ServerSpec:
         spec.map = spec.maps[spec.map_index]
         spec.mode = spec.modes[spec.mode_index]
         spec.persistent = persistent or spec.persistent
+        spec._read_playlist(raw)
         return spec
+
+    def _read_playlist(self, raw: dict) -> None:
+        sets = raw.get("match_mutators") or []
+        if not isinstance(sets, list):
+            raise ValueError("match_mutators must be a list")
+        if self.playlist or not (sets or self.shuffle):     # the engine's own cycle has no matches of ours
+            self.shuffle = False
+            return
+        size = max(len(self.maps), len(self.modes))
+        if size > MAX_PLAYLIST:
+            raise ValueError(f"a playlist has at most {MAX_PLAYLIST} matches")
+        self.maps, self.modes = (v * size if len(v) == 1 else v for v in (self.maps, self.modes))
+        if len(self.maps) != len(self.modes):
+            raise ValueError("a playlist needs one map and one mode for each match")
+        if sets and len(sets) != size:
+            raise ValueError("match_mutators needs one entry for each match")
+        sets = [None if s is None else mutators.clean(s) for s in sets]
+        self.match_mutators = sets if any(s is not None for s in sets) else []
+        self.mode_index = self.map_index
+        self.mode = self.modes[self.mode_index]
+        if self.shuffle:
+            order = raw.get("upcoming") or []
+            self.upcoming = [i for i in order if type(i) is int and 0 <= i < size]
+            self._shuffle_ahead()
+
+    @property
+    def paired(self) -> bool:
+        """One map and one mode per match, stepped together."""
+        return not self.playlist and len(self.maps) == len(self.modes) > 1
+
+    def same_matches(self, other: "ServerSpec") -> bool:
+        return (self.maps, self.modes, self.shuffle, self.playlist) == (other.maps, other.modes, other.shuffle, other.playlist)
+
+    def start_playlist(self) -> None:
+        """Puts the first match (or a freshly shuffled order) in front."""
+        order = random.sample(range(len(self.maps)), len(self.maps)) if self.shuffle else [0]
+        self._go_to(order[0])
+        self.upcoming = order[1:]
+        self._shuffle_ahead()
+
+    def keep_position(self, old: "ServerSpec") -> None:
+        """Where a playlist is, is decided here and not by the editor that sent it."""
+        self._go_to(old.map_index)
+        self.upcoming = list(old.upcoming)
+        self._shuffle_ahead()
+
+    def _go_to(self, index: int) -> None:
+        self.map_index = self.mode_index = index
+        self.map, self.mode = self.maps[index], self.modes[index]
+
+    def _shuffle_ahead(self) -> None:
+        """The intermission shows two matches, so the next round is drawn before this one runs out."""
+        size = len(self.maps)
+        while self.shuffle and self.repeat_maps and size > 1 and len(self.upcoming) < 2:
+            last = self.upcoming[-1] if self.upcoming else self.map_index
+            order = random.sample(range(size), size)
+            if order[0] == last:                    # never the same match twice in a row
+                order.append(order.pop(0))
+            self.upcoming += order
+
+    def _shuffled(self, steps: int) -> int:
+        if steps <= 0 or not self.upcoming:
+            return self.map_index
+        return self.upcoming[min(steps, len(self.upcoming)) - 1]
+
+    def mutators_after(self, steps: int) -> dict:
+        """What the match `steps` advances from now is played with."""
+        if not self.match_mutators:
+            return self.mutators
+        index = self._next_valid_indices(self.map_index, self.mode_index, steps)[0]
+        own = self.match_mutators[index]
+        return self.mutators if own is None else own
 
     def _step_pair(self, mi: int, gi: int) -> tuple[int, int]:
         maps = self.maps or [self.map]
@@ -94,6 +191,8 @@ class ServerSpec:
         from .catalog import compatible_maps_for_mode, is_compatible
         maps = self.maps or [self.map]
         modes = self.modes or [self.mode]
+        if self.shuffle:
+            return (self._shuffled(steps),) * 2
         mi = start_mi % len(maps)
         gi = start_gi % len(modes)
         max_tries = max(len(maps) * len(modes), 1)
@@ -140,15 +239,18 @@ class ServerSpec:
                     self.map_index = self.map_index % len(self.maps)
                     self.map = self.maps[self.map_index]
         elif len(self.maps) == len(self.modes):
-            pairs = [(m, g) for m, g in zip(self.maps, self.modes) if is_compatible(m, g)]
-            if pairs and len(pairs) != len(self.maps):
-                notes.append(f"pruned incompatible steps from paired queue: kept {len(pairs)}/{len(self.maps)}")
-                self.maps = [p[0] for p in pairs]
-                self.modes = [p[1] for p in pairs]
+            kept = [i for i, (m, g) in enumerate(zip(self.maps, self.modes)) if is_compatible(m, g)]
+            if kept and len(kept) != len(self.maps):
+                notes.append(f"pruned incompatible steps from paired queue: kept {len(kept)}/{len(self.maps)}")
+                self.maps = [self.maps[i] for i in kept]
+                self.modes = [self.modes[i] for i in kept]
+                self.match_mutators = [self.match_mutators[i] for i in kept] if self.match_mutators else []
+                self.upcoming = [kept.index(i) for i in self.upcoming if i in kept]
                 self.map_index = self.map_index % len(self.maps)
                 self.mode_index = self.map_index
                 self.map = self.maps[self.map_index]
                 self.mode = self.modes[self.mode_index]
+                self._shuffle_ahead()
         return notes
 
     def advance(self) -> None:
@@ -160,6 +262,8 @@ class ServerSpec:
         self.map_index, self.mode_index = self._next_valid_indices(self.map_index, self.mode_index, 1)
         self.map = self.maps[self.map_index]
         self.mode = self.modes[self.mode_index]
+        self.upcoming = self.upcoming[1:]
+        self._shuffle_ahead()
 
     def map_after(self, steps: int) -> str:
         """The map `steps` advances from now would load. Does not change the current entry."""
@@ -197,7 +301,7 @@ class Config:
     watchdog_seconds: float = 90.0
     operation_deadline: float = 240.0
     max_poll_failures: int = 15
-    allow_unknown_exe: bool = False  # accept a BLR.exe that is not the v1.40 depot build (see setup.py)
+    allow_unknown_exe: bool = False  # accept a BLR.exe that is not the v1.40 depot build (see clientpack.py)
     # Where the game servers get player profiles and inventories: "main" (they log in to a Main Server address, which
     # the hosts file must point at) or "shim" (a local stand-in on 127.0.0.1:9000-9003 serves join tickets that the
     # Main Server sends over the link, see blr_node/shim).
@@ -216,10 +320,23 @@ class Config:
     remote_control: bool | None = None
     disable_remote_control: bool = False
     auto_onboard: bool = True           # automatically submit /node/join when this node's key is not yet approved
+    # STUN/TURN beside the dedicated game servers. Off until the node opts in. The listen port and the relay
+    # range must not be the game ports (7777-7790) or the browser ping (8999).
+    turn_enabled: bool = False
+    turn_bind: str = "0.0.0.0"
+    turn_port: int = 3478
+    turn_relay_begin: int = 49152
+    turn_relay_end: int = 49216
+    turn_max_allocations: int = 32
+    turn_max_peers: int = 8
+    turn_advertised: dict = field(default_factory=dict)
     tier: str = "community"
     servers: list[ServerSpec] = field(default_factory=list)
     path: Path = Path("config.toml")
     data_dir: Path = Path("data")
+
+    def effective_main_url(self) -> str:
+        return self.main_server
 
     def remote_control_enabled(self) -> bool:
         if self.remote_control is not None:
@@ -299,6 +416,12 @@ def save_remote_control(cfg: Config, disabled: bool) -> None:
 
 def save_remote_control_enabled(cfg: Config, enabled: bool) -> None:
     save_remote_control(cfg, disabled=not bool(enabled))
+
+
+def save_turn(cfg: Config, enabled: bool) -> None:
+    """Persist the player-match relay switch. The listen and relay ports stay at their current values."""
+    cfg.turn_enabled = bool(enabled)
+    set_toml_key(cfg.path, "turn", "enabled", "true" if enabled else "false")
 
 
 def save_node_settings(cfg: Config, *, name: str | None = None, region: str | None = None,
@@ -398,6 +521,14 @@ def load(path: str | Path) -> Config:
     cfg.shim_user_id = int(shim.get("server_user_id", cfg.shim_user_id))
     cfg.ticket_ttl = float(shim.get("ticket_ttl", cfg.ticket_ttl))
     cfg.ticket_timeout = float(shim.get("ticket_timeout", cfg.ticket_timeout))
+    turn = raw.get("turn", {})
+    cfg.turn_enabled = bool(turn.get("enabled", cfg.turn_enabled))
+    cfg.turn_bind = str(turn.get("bind", cfg.turn_bind) or cfg.turn_bind)
+    cfg.turn_port = int(turn.get("port", cfg.turn_port))
+    cfg.turn_relay_begin = int(turn.get("relay_begin", cfg.turn_relay_begin))
+    cfg.turn_relay_end = int(turn.get("relay_end", cfg.turn_relay_end))
+    cfg.turn_max_allocations = max(1, int(turn.get("max_allocations", cfg.turn_max_allocations)))
+    cfg.turn_max_peers = max(1, int(turn.get("max_peers", cfg.turn_max_peers)))
     panel = raw.get("panel", {})
     cfg.panel_host = str(panel.get("host", cfg.panel_host))
     try:

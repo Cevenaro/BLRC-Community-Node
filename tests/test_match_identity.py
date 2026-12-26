@@ -67,6 +67,20 @@ class MatchIdentityTest(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(report["ended"] - report["started"], 600, delta=2)
         p0 = report["players"][0]
         self.assertEqual((p0["round_xp"], p0["end_xp"], p0["game_gp"], p0["won"]), (8625, 500, 180, True))
+        self.assertEqual(p0["counters"], {"Kill": 2, "Assist": 0})
+        self.assertNotIn("career", p0)
+
+    async def test_report_carries_harvested_career_counters(self):
+        st = player()
+        st.career = {"headshots": 3, "roundsfired": 40, "roundshit": 18, "kills_ar_pri_gen": 7}
+        self.slot.players = {3: Tracked(st, joined=0.0)}
+        snap = Snapshot(map="OffShore", match_over=True, winner_team=0, elapsed=120)
+        await self.sup._end_match(self.slot, snapshot=snap)
+        (report,) = [e for e in self.events if e["type"] == "match_end"]
+        row = report["players"][0]
+        self.assertEqual(row["career"]["kills_ar_pri_gen"], 7)
+        self.assertEqual((row["headshots"], row["fired"], row["hits"]), (3, 40, 18))
+        self.assertEqual(row["kills"], 2)
 
 
 if __name__ == "__main__":

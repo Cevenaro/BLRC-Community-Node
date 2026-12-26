@@ -19,7 +19,7 @@ The shipping Blacklight: Retribution v1.40 executable (`BLR.exe`, Steam App `209
    - Generates a local Ed25519 keypair (`data/node.key` / `data/node.pub`) on first start — zero passwords or pre-shared tokens.
    - Connects to your configured `BLRC Main Server v1.40` (`ws://127.0.0.1:9010/node` by default). If automatic onboarding is enabled on the Main Server, pairing completes immediately; if manual approval is required (`auto_approve_onboarding = false`), your 8-character onboarding code stays queued on the Main Server for **48 hours (`172,800 s`)** and connects automatically once approved.
 4. **Local Owner Web Panel (`blr_node/panel/` & `ui/`, TCP `5176`):**
-   - Built-in web UI for adding/removing server instances, building map & gamemode rotations across all 24 maps and 13 modes (with automatic map/mode compatibility validation), setting passwords, bot counts, and `min_players`, kicking players, resetting matches, and inspecting mounted DLC packages.
+   - Built-in web UI for adding/removing server instances, building map & gamemode rotations across all 24 stock maps and 13 modes (with automatic map/mode compatibility validation; the seven v3.02 maps need their DLC pack), playlists with their own mutators per match, shuffle, bot difficulty, passwords, bot counts, and `min_players`, kicking players, resetting matches, and inspecting mounted DLC packages.
 
 ---
 
@@ -109,7 +109,7 @@ docker compose logs -f
 On first start, the log prints your **8-character onboarding code** and your one-time **Web Panel setup code**:
 
 ```text
-BLRC Community Node v1.07 (1.07-beta-r6) 'Community Node' (US), code ABCD1234, ...
+BLRC Community Node v1.10 (1.07-beta-r6) 'Community Node' (US), code ABCD1234, ...
 panel listening on http://0.0.0.0:5176
 panel setup code: a1b2c3d4  (open the page and enter it once; it is not a game password)
 ```
@@ -188,6 +188,9 @@ py -3.13 -m blr_node run --respawn
 
 - **Bots vs `max_players`:** Bots occupy player slots (`bots = 16` with `max_players = 16` leaves `0` human slots; set `max_players = 32` when running `16` bots).
 - **`min_players`:** Human players required in `FoxIntermission` before the match countdown begins (`1` allows solo start; `0` uses the stock default of `2`).
+- **Mutators:** set per lobby, or per match in a playlist, in **Web Panel -> Game servers -> Customise** (gravity, jump, sprint, health, headshots only, forced or disabled weapons, gear, and depot items).
+- **Bot tuning:** `bot_difficulty` is `stock`, `easy`, `normal`, `hard`, or `veteran`. Fine tuning is in `data/bots.toml`, written on the first start with bots.
+- **Player-match relay (optional, off by default):** `[turn] enabled = true` runs a STUN/TURN relay on UDP `3478` and `49152`-`49216`. It uses [libjuice](https://github.com/paullouisageneau/libjuice) 1.7.6 (MPL-2.0, `native/juice.dll`); the small wrapper is `native/turn_child.c`.
 - **Rebuilding the Web Panel UI (Optional):** Pre-built assets are already in `blr_node/panel/dist/`. To rebuild after editing `ui/src/`:
   ```bash
   cd ui && npm install && npm run build
