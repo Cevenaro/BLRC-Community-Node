@@ -1,2 +1,2 @@
 """Release label of this node."""
-RELEASE = "BLRC Community Node v1.11"
+RELEASE = "BLRC Community Node v1.12"
