@@ -18,6 +18,8 @@ function normalizeCatalog(raw) {
           category: m.category || 'core',
           filtered: Boolean(m.filtered),
           note: m.note || '',
+          approved: m.approved,   // custom maps only
+          reason: m.reason || '',
         }
   ));
   const modes = (raw?.modes || []).map((g, idx) => ({
@@ -36,7 +38,31 @@ function normalizeCatalog(raw) {
     modes,
     presets: raw?.presets || [],
     playlists: raw?.playlists || [],
+    problems: raw?.problems || [],
   };
+}
+
+/** Why this server will not be listed, and which map packs the node found but cannot use. */
+function CustomMapNotes({ maps, problems }) {
+  const names = maps.map((m) => m.name).join(', ');
+  return (
+    <>
+      {maps.length > 0 && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          {names} {maps.length === 1 ? 'is' : 'are'} not approved on the web app. This server is not listed in the in-game browser. You can still join it on this PC.
+          <ul className="mt-1 text-amber-200/70">
+            {maps.filter((m) => m.reason).map((m) => <li key={m.package}>{m.name}: {m.reason}.</li>)}
+          </ul>
+        </div>
+      )}
+      {problems.length > 0 && (
+        <div className="rounded-lg border border-slate-700 bg-slate-900/60 px-3 py-2 text-xs text-slate-400">
+          Map packs this node cannot use:
+          <ul className="mt-1">{problems.map((p) => <li key={p}>{p}</li>)}</ul>
+        </div>
+      )}
+    </>
+  );
 }
 
 function isMapCompatible(mapObj, modeVal) {
@@ -233,7 +259,7 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
     const kept = (form.maps || []).filter((p) => isMapCompatible(findMapObj(p), modeVal));
     let nextMaps = kept;
     if (!nextMaps.length) {
-      const defaults = modeVal === 'CTDM' ? compat : compat.filter((m) => !m.filtered);
+      const defaults = modeVal === 'CTDM' ? compat : compat.filter((m) => !m.filtered && m.category !== 'custom');
       nextMaps = (defaults.length ? defaults : compat).map((m) => m.package);
     }
     const nextMap = nextMaps.includes(form.map) ? form.map : nextMaps[0];
@@ -388,6 +414,61 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
     commitQueue(queueSteps.filter((_, i) => i !== idx));
   };
 
+  const unapprovedMaps = [...new Set(form.maps || [])].map(findMapObj).filter((m) => m?.approved === false);
+
+  const mapTile = (m) => {
+    const selected = (form.maps || []).includes(m.package);
+    const isNext = selected && form.map === m.package;
+    return (
+      <div
+        key={m.package}
+        role="button"
+        tabIndex={0}
+        onClick={() => toggleSingleMap(m.package)}
+        onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && toggleSingleMap(m.package)}
+        title={[m.note || m.package, m.reason].filter(Boolean).join('. ')}
+        className={cx(
+          'flex cursor-pointer items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition select-none',
+          selected
+            ? 'border-emerald-500/60 bg-emerald-500/10 text-slate-100'
+            : 'border-slate-800 bg-slate-900/50 text-slate-400 hover:border-slate-700 hover:text-slate-200',
+          disabled && 'pointer-events-none opacity-50',
+        )}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <span className={cx(
+            'flex h-4 w-4 shrink-0 items-center justify-center rounded border',
+            selected ? 'border-emerald-400 bg-emerald-500 text-slate-950' : 'border-slate-600 bg-slate-950',
+          )}>
+            {selected && <Check size={11} strokeWidth={3} />}
+          </span>
+          <span className="truncate font-medium">{m.name}</span>
+          {m.category === 'competitive' && <Pill color="sky" className="px-1.5 py-0 text-[10px]">4v4</Pill>}
+          {m.category === 'variant' && <Pill color="amber" className="px-1.5 py-0 text-[10px]">Variant</Pill>}
+          {m.category === 'custom' && (m.approved
+            ? <Pill color="green" className="shrink-0 px-1.5 py-0 text-[10px]">Approved</Pill>
+            : <Pill color="amber" className="shrink-0 px-1.5 py-0 text-[10px]">This PC only</Pill>)}
+          {m.filtered && m.category === 'coop' && <Pill color="amber" className="px-1.5 py-0 text-[10px]">Dev</Pill>}
+        </div>
+        {selected && (
+          <button
+            type="button"
+            onClick={(e) => pinSingleMap(m.package, e)}
+            title={isNext ? 'Streams first / next' : 'Click to stream this map next'}
+            className={cx(
+              'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold transition',
+              isNext
+                ? 'bg-emerald-500 text-slate-950'
+                : 'bg-slate-800 text-slate-400 hover:bg-slate-700 hover:text-slate-100',
+            )}
+          >
+            {isNext ? 'Next' : <Pin size={10} />}
+          </button>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/50 p-3.5">
       {cat.presets.length > 0 && !compact && (
@@ -491,7 +572,7 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
                   type="button"
                   disabled={disabled}
                   onClick={() => {
-                    const core = compatibleMaps.filter((m) => !m.filtered).map((m) => m.package);
+                    const core = compatibleMaps.filter((m) => !m.filtered && m.category !== 'custom').map((m) => m.package);
                     const next = core.length ? core : compatibleMaps.map((m) => m.package);
                     const pinned = next.includes(form.map) ? form.map : next[0];
                     patch({ maps: next, modes: [activeSingleMode], map: pinned, mode: activeSingleMode, map_index: Math.max(0, next.indexOf(pinned)), mode_index: 0 });
@@ -515,56 +596,16 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
             </div>
 
             <div className="grid max-h-56 grid-cols-2 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-3 xl:max-h-none">
-              {visibleCompatibleMaps.map((m) => {
-                const selected = (form.maps || []).includes(m.package);
-                const isNext = selected && form.map === m.package;
-                return (
-                  <div
-                    key={m.package}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => toggleSingleMap(m.package)}
-                    onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && toggleSingleMap(m.package)}
-                    title={m.note || m.package}
-                    className={cx(
-                      'flex cursor-pointer items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition select-none',
-                      selected
-                        ? 'border-emerald-500/60 bg-emerald-500/10 text-slate-100'
-                        : 'border-slate-800 bg-slate-900/50 text-slate-400 hover:border-slate-700 hover:text-slate-200',
-                      disabled && 'pointer-events-none opacity-50',
-                    )}
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className={cx(
-                        'flex h-4 w-4 shrink-0 items-center justify-center rounded border',
-                        selected ? 'border-emerald-400 bg-emerald-500 text-slate-950' : 'border-slate-600 bg-slate-950',
-                      )}>
-                        {selected && <Check size={11} strokeWidth={3} />}
-                      </span>
-                      <span className="truncate font-medium">{m.name}</span>
-                      {m.category === 'competitive' && <Pill color="sky" className="px-1.5 py-0 text-[10px]">4v4</Pill>}
-                      {m.category === 'variant' && <Pill color="amber" className="px-1.5 py-0 text-[10px]">Variant</Pill>}
-                      {m.filtered && m.category === 'coop' && <Pill color="amber" className="px-1.5 py-0 text-[10px]">Dev</Pill>}
-                    </div>
-                    {selected && (
-                      <button
-                        type="button"
-                        onClick={(e) => pinSingleMap(m.package, e)}
-                        title={isNext ? 'Streams first / next' : 'Click to stream this map next'}
-                        className={cx(
-                          'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold transition',
-                          isNext
-                            ? 'bg-emerald-500 text-slate-950'
-                            : 'bg-slate-800 text-slate-400 hover:bg-slate-700 hover:text-slate-100',
-                        )}
-                      >
-                        {isNext ? 'Next' : <Pin size={10} />}
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
+              {visibleCompatibleMaps.filter((m) => m.category !== 'custom').map(mapTile)}
             </div>
+            {visibleCompatibleMaps.some((m) => m.category === 'custom') && (
+              <>
+                <div className="mb-1.5 mt-3 text-xs font-medium text-slate-300">Custom maps found on this node</div>
+                <div className="grid gap-1.5 sm:grid-cols-2">
+                  {visibleCompatibleMaps.filter((m) => m.category === 'custom').map(mapTile)}
+                </div>
+              </>
+            )}
 
             {incompatibleMaps.length > 0 && (
               <p className="mt-1.5 text-[11px] text-slate-500">
@@ -574,6 +615,8 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
           </div>
         </div>
       )}
+
+      <CustomMapNotes maps={unapprovedMaps} problems={cat.problems} />
 
       {tab === 'queue' && (
         <div className="space-y-2">
@@ -621,7 +664,7 @@ export default function RotationBuilder({ form, onChange, catalog: rawCatalog, d
                   >
                     {rowCompatMaps.map((m) => (
                       <option key={m.package} value={m.package}>
-                        {m.name}{m.filtered ? ' (Variant/4v4)' : ''}
+                        {m.name}{m.filtered ? ' (Variant/4v4)' : ''}{m.approved === false ? ' (this PC only)' : ''}
                       </option>
                     ))}
                   </Select>

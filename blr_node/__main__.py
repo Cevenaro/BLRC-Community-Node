@@ -59,13 +59,13 @@ def _build_client(args) -> None:
 
 def _probe_all(cfg: config_mod.Config, args) -> None:
     """Boots each map in turn (one game server at a time) and prints PASS/FAIL with load time and RAM."""
-    from .catalog import MAPS
+    from .catalog import all_maps
     from .game.process import GameProcess
     exe = Path(args.exe or cfg.blr_exe)
     port = cfg.port_range[0]
     wanted = {m.lower() for m in args.maps} if args.maps else None
     failed = 0
-    for info in MAPS:
+    for info in all_maps():
         if wanted and info.package.lower() not in wanted and info.provider.lower() not in wanted:
             continue
         spec = ServerSpec(name="probe", map=info.package, mode=args.mode, bots=4)

@@ -203,6 +203,15 @@ py -3.13 -m blr_node run --respawn
 
 ---
 
+## Custom Maps
+
+Put a map pack in its own folder under `FoxGame/DLC/PCConsole/` of the game files the node uses, for example `FoxGame/DLC/PCConsole/MyMap/`. The node reads the pack's `FoxMapInfo.ini` and adds its maps to the map list of the Web Panel by itself. Restart a running game server once, because the game loads its content only when it starts.
+
+- **Approved:** every file in the folder matches, by size and SHA-256, a mod on the Main Server's approved list. Servers with it can show up in the in-game server browser.
+- **This PC only:** anything else, also when one file was changed, added or removed. The server runs and you can join it on your own PC, but the node does not report it to the Main Server, so it is never listed and its matches earn nothing. The Web Panel says which file is the reason.
+
+A Main Server that has no approved list yet makes every custom map "This PC only". The seven v3.02 maps are not custom maps and work as before.
+
 ## Repository Layout
 
 ```text

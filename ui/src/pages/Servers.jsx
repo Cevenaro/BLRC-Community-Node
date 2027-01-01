@@ -445,6 +445,11 @@ export default function Servers() {
                     {r.playlist ? <span>· playlist {r.playlist}</span> : <span>· {r.maps?.length || 1} map(s)</span>}
                     {r.min_players ? <span>· min {r.min_players}p</span> : null}
                   </div>
+                  {r.unapproved_maps?.length ? (
+                    <Pill color="amber" className="mt-1" title={`Not approved on the web app: ${r.unapproved_maps.join(', ')}. This server is not listed in the in-game browser.`}>
+                      This PC only
+                    </Pill>
+                  ) : null}
                   <MutatorBadges active={r.mutators_active} />
                 </div>
               ),

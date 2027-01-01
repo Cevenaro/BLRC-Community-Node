@@ -14,6 +14,7 @@ from pathlib import Path
 from .. import config as config_mod
 from .. import log
 from ..config import DEFAULT_MAIN
+from ..custom_maps import listed
 from ..release import RELEASE
 from .auth import COOKIE, SESSION_IDLE, PanelStore, password_problem
 
@@ -199,7 +200,7 @@ class Panel:
         if path == "/api/rotation" and method == "PUT":
             return self._ok(await self._set_rotation(req))
         if path == "/api/catalog" and method == "GET":
-            return self._ok(self._catalog())
+            return self._ok(await self._catalog())
         if path == "/api/settings" and method == "GET":
             return self._ok(self._settings())
         if path == "/api/settings" and method == "PUT":
@@ -324,9 +325,12 @@ class Panel:
         return {"servers": [asdict(s) for s in self.supervisor.cfg.servers],
                 "max_servers": self.cfg.max_servers}
 
-    def _catalog(self) -> dict:
+    async def _catalog(self) -> dict:
         from ..catalog import catalog_payload
-        return catalog_payload()
+        library = getattr(self.link, "maps", None)
+        if library is not None:      # a map pack copied in a moment ago shows up when the editor opens
+            await asyncio.to_thread(library.rescan)
+        return {**catalog_payload(), "problems": list(library.problems) if library is not None else []}
 
     def _turn_status(self) -> dict:
         turn = getattr(self.link, "turn", None)
@@ -409,7 +413,7 @@ class Panel:
         ws = getattr(self.link, "_ws", None)
         if ws is not None and self.supervisor is not None:
             with contextlib.suppress(Exception):
-                await ws.send(json.dumps({"type": "heartbeat", "servers": self.supervisor.describe(),
+                await ws.send(json.dumps({"type": "heartbeat", "servers": listed(self.supervisor.describe()),
                                           "node": {**self.supervisor.node_stats(),
                                                    "outbox": self.link.outbox.stats(),
                                                    "dlc": self.link.dlc.scan(),
@@ -659,13 +663,16 @@ class Panel:
 
     async def _dlc_rescan(self) -> dict:
         store = self._dlc_store()
+        library = getattr(self.link, "maps", None)
+        if library is not None:
+            await library.refresh()
         compact = await asyncio.to_thread(store.scan, False)
         ws = getattr(self.link, "_ws", None)
         if ws is not None and self.supervisor is not None:
             with contextlib.suppress(Exception):
                 await ws.send(json.dumps({
                     "type": "heartbeat",
-                    "servers": self.supervisor.describe(),
+                    "servers": listed(self.supervisor.describe()),
                     "node": {
                         **self.supervisor.node_stats(),
                         "outbox": self.link.outbox.stats(),

@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..catalog import MODES, find_map
+from ..catalog import CUSTOM_MAPS, MODES, find_map
 from .career import harvest_pri_career, harvest_weapon_kills, weapon_career_suffix
 from .combat import Combatant
 from .balance_cdo import (
@@ -229,6 +229,7 @@ class GameProcess:
         landing_patched = self._patch_bot_landing()
         self.engine.refresh_dlc(self.layout.names["RefreshDLC"])
         self._refresh_dlc_unlockables()
+        self._refill_map_list()
         self._load_balance_cdo_entries()
         self._apply_balance_cdo_overrides()
         self._check(end, "DLC")
@@ -310,6 +311,45 @@ class GameProcess:
             path.replace(path.with_suffix(".old.log"))
         with path.open("a", encoding="utf-8") as out:
             out.writelines(self._bots.text(note, names) + "\n" for note in notes)
+
+    def _refill_map_list(self) -> None:
+        """v1.40 fills MapProviders once at the start, before it reads the DLC. Packs made with the SDK carry a script that
+        fills it again; for a pack without one, do the same here, or the game cannot rotate to its maps."""
+        if not CUSTOM_MAPS or self.proc is None or self.objects is None or self.engine is None:
+            return
+        log = logging.getLogger("blr_node")
+        try:
+            maps_off = self.layout.off("FoxDataStore_MenuItems", "MapProviders")
+            name_off = self.layout.off("FoxDataProvider_MapInfo", "MapName")
+            store = map_class = 0
+            for obj in self.objects.all():
+                kind = self.objects.class_name(obj)
+                if kind == "FoxDataStore_MenuItems" and not self.objects.name(obj).startswith("Default__"):
+                    store = store or obj
+                elif kind == "Class" and self.objects.name(obj) == "FoxDataProvider_MapInfo":
+                    map_class = obj
+            if not store or not map_class or maps_off is None or name_off is None:
+                log.warning("the map list of the game was not found; custom maps may not load")
+                return
+            known = {self.proc.fstring(o + name_off).lower() for o in self.proc.tarray(store + maps_off, 256) if o}
+            missing = [m.package for m in CUSTOM_MAPS if m.package.lower() not in known]
+            if not missing:
+                return
+            function = "GetAllResourceDataProviders"
+            index = self.objects.names.find({function}).get(function)
+            if index is None:
+                log.warning(f"{function} is not in this game; not in its map list: {', '.join(missing)}")
+                return
+            # (class ProviderClass, out array<UIResourceDataProvider> Providers); the game owns the array it returns.
+            out = self.engine.call_event(b"\xbe" + struct.pack("<I", store), index, struct.pack("<I", map_class) + bytes(12))
+            data, count = struct.unpack_from("<Ii", out, 4)
+            if not data or count <= len(known):
+                log.warning(f"the game does not know these custom maps: {', '.join(missing)}")
+                return
+            self.proc.write(store + maps_off, out[4:16])
+            log.info(f"the map list of the game now has {count} maps")
+        except Exception as exc:
+            log.warning(f"could not refill the map list of the game: {exc}")
 
     def _refresh_dlc_unlockables(self) -> None:
         """Rebuild FoxDataStore_Unlockables provider arrays after RefreshDLC() merges DLC FoxMagazine/FoxUnlocks INIs."""
@@ -672,7 +712,7 @@ class GameProcess:
             hit = table.get(key.lower())
             if hit is not None:
                 return hit
-        if info is not None and not table:
+        if info is not None and not table and info.index >= 0:
             return info.index
         if info is not None and table:
             logging.getLogger("blr_node").warning(
@@ -699,7 +739,7 @@ class GameProcess:
                 self._provider_warned = True
             return {}
         found: dict[str, int] = {}
-        for index, obj in enumerate(self.proc.tarray(store + maps_off, 64)):
+        for index, obj in enumerate(self.proc.tarray(store + maps_off, 256)):
             if not obj:
                 continue
             label = self.proc.fstring(obj + name_off)

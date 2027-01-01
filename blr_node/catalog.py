@@ -93,6 +93,9 @@ MODES = [GameMode(*m) for m in (
     (12, "LastManStanding", "FoxGame.FoxGameMP_LMS", "LMS", "Last Man Standing", 10, 5, 12, 0, "Single-life free-for-all elimination"),
 )]
 
+# Maps found in FoxGame/DLC/PCConsole, filled by custom_maps. The live index of one comes from the running game.
+CUSTOM_MAPS: list[MapInfo] = []
+
 CORE_PVP_PACKAGES: list[str] = [m.package for m in MAPS if m.category == "core"]
 
 # Exact [Section FoxDataProvider_Playlist] names present inside v1.40 FoxPlaylists.ini.
@@ -223,7 +226,13 @@ MODE_ALIASES = {
     "eos": "EOTS",
     "siege": "PL",
     "s&d": "SND",
+    "s+d": "SND",
 }
+
+
+def all_maps() -> list[MapInfo]:
+    """The maps of the game first: a custom map never hides one of them."""
+    return [*MAPS, *CUSTOM_MAPS]
 
 
 def map_by_index(index: int | None) -> MapInfo | None:
@@ -237,7 +246,7 @@ def find_map(name: str) -> MapInfo | None:
     lowered = (name or "").strip().lower()
     if not lowered:
         return None
-    return next((m for m in MAPS if lowered in (m.package.lower(), m.provider.lower(), m.name.lower())), None)
+    return next((m for m in all_maps() if lowered in (m.package.lower(), m.provider.lower(), m.name.lower())), None)
 
 
 def find_mode(name: str) -> GameMode | None:
@@ -271,7 +280,7 @@ def compatible_maps_for_mode(mode_name: str, *, include_filtered: bool = True) -
     g = find_mode(mode_name)
     if g is None:
         return []
-    return [m for m in MAPS if g.abbreviation in m.supported_modes and (include_filtered or not m.filtered)]
+    return [m for m in all_maps() if g.abbreviation in m.supported_modes and (include_filtered or not m.filtered)]
 
 
 def compatible_modes_for_map(map_name: str) -> list[GameMode]:
@@ -354,8 +363,9 @@ def catalog_payload() -> dict:
                 "category": m.category,
                 "filtered": m.filtered,
                 "note": m.note,
+                **({"approved": m.approved, "folder": m.folder, "reason": m.reason} if m.category == "custom" else {}),
             }
-            for m in MAPS
+            for m in all_maps()
         ],
         "modes": [
             {
