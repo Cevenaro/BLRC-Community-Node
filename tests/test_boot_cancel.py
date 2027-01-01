@@ -215,7 +215,7 @@ class GameProcessCancelTests(unittest.TestCase):
 
     def test_launch_args_ensures_region_zero(self):
         norm = process_mod._launch_args
-        self.assertEqual(norm(""), "-Region=0")
+        self.assertEqual(norm(""), "-nosplash -Region=0")
         self.assertEqual(norm("-unattended"), "-unattended -nosplash -Region=0")
         self.assertEqual(norm("-NoSplash -unattended"), "-NoSplash -unattended -Region=0")
         self.assertEqual(norm("?user=gameserver?password=shim -unattended"),
