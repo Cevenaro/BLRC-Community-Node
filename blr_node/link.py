@@ -276,6 +276,8 @@ class Link:
         self._order_lock = asyncio.Lock()
         self.dlc = DlcStore.from_config(cfg)
         self.maps = MapLibrary(cfg)
+        self._restarts: set[asyncio.Task] = set()
+        self.local_main = False     # the Main Server of a launcher, which only the players of this PC can reach
         self.nat = NatPipes(cfg, self._signal, self._listed_port)
         self.restart = asyncio.Event()
         self._dlc_restart_task: asyncio.Task | None = None
@@ -351,8 +353,10 @@ class Link:
             self._requests.pop(req, None)
 
     def reported(self) -> list[dict]:
-        """The servers the Main Server hears about: not the ones with a custom map that is not approved."""
-        return listed(self.supervisor.describe()) if self.supervisor is not None else []
+        """The servers the Main Server hears about: not the ones with a custom map that is not approved, unless it is
+        the one of a launcher on this PC."""
+        servers = self.supervisor.describe() if self.supervisor is not None else []
+        return servers if self.local_main else listed(servers)
 
     def _listed_port(self, key: str) -> int | None:
         """The game port of a server that the Main Server lists."""
@@ -374,6 +378,8 @@ class Link:
         await self.advertise_turn()
 
     def _unlisted(self, key: str) -> bool:
+        if self.local_main:
+            return False
         slot = getattr(self.supervisor, "slots", {}).get(key)
         return slot is not None and bool(slot.unapproved_maps())
 
@@ -421,9 +427,12 @@ class Link:
                     self.cfg.tier = str(welcome.get("tier") or "community")
                     self.identity.accept(welcome.get("identity"))
                     self.nat.supported = welcome.get("nat") is True
+                    self.local_main = welcome.get("local") is True and ws.remote_address[0] in ("127.0.0.1", "::1")
                     logger.info(f"connected to {self.cfg.effective_main_url()} as node {welcome.get('node_id')} "
                                 f"'{welcome.get('name')}' ({self.cfg.tier})")
                     attempt = 0
+                    if self.local_main and self.maps.mods:
+                        await self._forget_approved()
                     self._ws = ws
                     self.note_up()
                     if self.supervisor is not None:
@@ -478,11 +487,23 @@ class Link:
             except Exception as ex:   # a bug here must not end the node (gather would stop every game server)
                 logger.exception(f"Main Server link failed unexpectedly: {ex!r}")
             self.note_down()
+            self.local_main = False
             delay = RECONNECT_DELAYS[min(attempt, len(RECONNECT_DELAYS) - 1)]
             attempt += 1
             self._wake_connect.clear()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._wake_connect.wait(), delay)
+
+    async def _forget_approved(self) -> None:
+        """The node came from a Main Server with an approved list. The game of a player loads copied maps in another way than
+        approved ones, so the servers that started with approved maps start again."""
+        running = self.supervisor.describe() if self.supervisor is not None else []
+        await self.maps.forget()
+        for server in running:
+            if server.get("mods"):
+                task = asyncio.create_task(self.supervisor.restart(server["key"]))
+                self._restarts.add(task)
+                task.add_done_callback(self._restarts.discard)
 
     async def advertise_turn(self) -> None:
         """Tell Main Server the relay or NAT traversal is on or off without dropping the game servers."""
