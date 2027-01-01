@@ -109,7 +109,7 @@ docker compose logs -f
 On first start, the log prints your **8-character onboarding code** and your one-time **Web Panel setup code**:
 
 ```text
-BLRC Community Node v1.11 (1.07-beta-r6) 'Community Node' (US), code ABCD1234, ...
+BLRC Community Node v1.12 (1.07-beta-r6) 'Community Node' (US), code ABCD1234, ...
 panel listening on http://0.0.0.0:5176
 panel setup code: a1b2c3d4  (open the page and enter it once; it is not a game password)
 ```
@@ -191,7 +191,7 @@ page listens on `127.0.0.1` only. Your router has to forward the UDP ports, unle
 keeps `config.toml` and `data` (the node's key); add `--delete-data` to remove those too.
 
 `python deploy/package_windows.py` builds the zip on any system. Pushing a tag equal to the version in `VERSION` (such
-as `v1.11`) publishes it.
+as `v1.12`) publishes it.
 
 ---
 

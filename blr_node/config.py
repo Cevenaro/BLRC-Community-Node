@@ -334,7 +334,10 @@ class Config:
     nat_enabled: bool = False
     tier: str = "community"
     # Ed25519 public keys (base64) that may sign an approved custom map.
-    map_publisher_keys: tuple = ("We/s+4fIQf3EKDRKuCtg25pKtyoi6YP9gMNV8noCC1U=",)
+    map_publisher_keys: tuple = (
+        "nx4Q/thbOibK9dPay58pnIYF+/3CIKkMsCP8ADFiC9Q=",  # Manager, signs approved maps
+        "ArfPkAgsocuZiUiEdh7nWTwyhbwhlkjuWBpEQAHFafQ=",  # for signing by hand
+    )
     servers: list[ServerSpec] = field(default_factory=list)
     path: Path = Path("config.toml")
     data_dir: Path = Path("data")

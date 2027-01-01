@@ -5,7 +5,7 @@
 Works on any system. Python is the Python Software Foundation's own NuGet package; every download is checked against a
 SHA-256 in this folder. The zip holds:
 
-    VERSION       "BLRC Community Node v1.11"
+    VERSION       "BLRC Community Node v1.12"
     python/       python.exe, which only looks in the folders below (python313._pth), never at PATH or PYTHONPATH
     app/          blr_node, native, libraries
 """
