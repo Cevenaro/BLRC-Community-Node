@@ -171,6 +171,28 @@ Copy-Item config.example.toml config.toml
 py -3.13 -m blr_node run --respawn
 ```
 
+### As a Windows service
+
+The BLRC Launcher installs the node this way, from the `blrc-community-node-windows.zip` of a release (Python is inside,
+nothing to install first). By hand, in an administrator PowerShell:
+
+```powershell
+$node = "$env:ProgramFiles\BLRC\Community Node"
+Expand-Archive blrc-community-node-windows.zip "$node\package"
+& "$node\package\python\python.exe" -m blr_node service install --home $node --source "C:\Games\Blacklight Retribution\Live" --main <main server>
+```
+
+This copies the server files (~0.9 GB), opens the Windows firewall for the game servers and the browser ping, and starts
+the service `BLRCCommunityNode`, which then starts with Windows. It runs under its own account without administrator
+rights: it can write to `config.toml`, `data`, `logs` and the game's own folders, not to the program or `BLR.exe`. The
+page listens on `127.0.0.1` only. Your router still has to forward the UDP ports.
+
+`service install` again repairs or updates it and keeps the settings. `service uninstall --home $node` removes it and
+keeps `config.toml` and `data` (the node's key); add `--delete-data` to remove those too.
+
+`python deploy/package_windows.py` builds the zip on any system. Pushing a tag equal to the version in `VERSION` (such
+as `v1.10`) publishes it.
+
 ---
 
 ## Pairing with `BLRC Main Server v1.40`

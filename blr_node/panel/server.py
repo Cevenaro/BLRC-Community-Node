@@ -166,7 +166,7 @@ class Panel:
 
     async def _api(self, req: dict):
         method, path = req["method"], req["path"]
-        public = method == "GET" and path == "/api/auth/status"
+        public = method == "GET" and path in ("/api/auth/status", "/api/health")
         if not public:
             if path.startswith("/api/setup/") or path == "/api/auth/login":
                 pass
@@ -177,6 +177,8 @@ class Panel:
                 req["user"] = user
         if path == "/api/auth/status" and method == "GET":
             return self._ok(self._status(req), req)
+        if path == "/api/health" and method == "GET":
+            return self._ok(self._health())
         if path == "/api/setup/verify" and method == "POST":
             return self._ok(self._setup_verify(req))
         if path == "/api/setup/owner" and method == "POST":
@@ -247,6 +249,16 @@ class Panel:
         return {"setup_complete": self.store.setup_complete(),
                 "user": {"username": name, "role": "owner"} if name else None,
                 "version": RELEASE}
+
+    def _health(self) -> dict:
+        """For the launcher, without signing in: only what the in-game server browser shows about this node anyway."""
+        servers = self.supervisor.describe() if self.supervisor is not None else []
+        return {"version": RELEASE, "name": self.cfg.name, "setup_complete": self.store.setup_complete(),
+                "onboarded": bool(getattr(self.link, "onboarded", False)),
+                "connected": getattr(self.link, "_ws", None) is not None,
+                "servers_running": sum(1 for s in servers if s.get("state") == "running"),
+                "servers_total": len(servers),
+                "players_online": sum(int(s.get("players") or 0) for s in servers)}
 
     def _setup_verify(self, req: dict) -> dict:
         if self.store.setup_complete():

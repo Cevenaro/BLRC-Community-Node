@@ -6,6 +6,7 @@ data/
 node-data/
 logs/
 builds/
+/dist/
 wheels/
 deploy/wheels/
 SHA256SUMS

@@ -1,7 +1,6 @@
 """Crash-safe file writes and owner-only permissions for the node's config and token."""
 from __future__ import annotations
 
-import getpass
 import os
 import subprocess
 import sys
@@ -10,15 +9,46 @@ import time
 from pathlib import Path
 
 
+def current_sid() -> str:
+    """The SID of the account this process runs as (Windows)."""
+    import ctypes
+    from ctypes import wintypes as w
+    advapi, kernel = ctypes.WinDLL("advapi32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.LocalFree.argtypes = [w.LPVOID]
+    advapi.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
+    advapi.GetTokenInformation.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD)]
+    advapi.ConvertSidToStringSidW.argtypes = [w.LPVOID, ctypes.POINTER(w.LPWSTR)]
+    token, size, text = w.HANDLE(), w.DWORD(), w.LPWSTR()
+    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x8, ctypes.byref(token)):     # TOKEN_QUERY
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        buffer = ctypes.create_string_buffer(256)       # TOKEN_USER: a pointer to the SID, then the SID itself
+        if not advapi.GetTokenInformation(token, 1, buffer, len(buffer), ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        sid = ctypes.cast(buffer, ctypes.POINTER(w.LPVOID))[0]
+        if not advapi.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return text.value or ""
+        finally:
+            kernel.LocalFree(text)
+    finally:
+        kernel.CloseHandle(token)
+
+
 def restrict_to_owner(path: Path) -> bool:
     """Makes `path` readable by its owner (and, on Windows, SYSTEM and Administrators) only. Best effort: returns
     False when it could not be done, never raises (a node with a world-readable token still runs)."""
     try:
         if sys.platform == "win32":
-            user = os.environ.get("USERNAME") or getpass.getuser()
+            # SIDs, not names: USERNAME is the computer's name under a service account, and "Administrators" is called
+            # something else on a German or French Windows.
             result = subprocess.run(
-                ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(F)", "SYSTEM:(F)", "Administrators:(F)"],
-                capture_output=True, timeout=20)
+                ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{current_sid()}:(F)", "*S-1-5-18:(F)",
+                 "*S-1-5-32-544:(F)"],
+                capture_output=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
             return result.returncode == 0
         os.chmod(path, 0o600)
         return True
