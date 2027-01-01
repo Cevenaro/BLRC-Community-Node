@@ -276,6 +276,7 @@ class Link:
         self._order_lock = asyncio.Lock()
         self.dlc = DlcStore.from_config(cfg)
         self.maps = MapLibrary(cfg)
+        self._restarts: set[asyncio.Task] = set()
         self.local_main = False     # the Main Server of a launcher, which only the players of this PC can reach
         self.nat = NatPipes(cfg, self._signal, self._listed_port)
         self.restart = asyncio.Event()
@@ -430,6 +431,8 @@ class Link:
                     logger.info(f"connected to {self.cfg.effective_main_url()} as node {welcome.get('node_id')} "
                                 f"'{welcome.get('name')}' ({self.cfg.tier})")
                     attempt = 0
+                    if self.local_main and self.maps.mods:
+                        await self._forget_approved()
                     self._ws = ws
                     self.note_up()
                     if self.supervisor is not None:
@@ -490,6 +493,17 @@ class Link:
             self._wake_connect.clear()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._wake_connect.wait(), delay)
+
+    async def _forget_approved(self) -> None:
+        """The node came from a Main Server with an approved list. The game of a player loads copied maps in another way than
+        approved ones, so the servers that started with approved maps start again."""
+        running = self.supervisor.describe() if self.supervisor is not None else []
+        await self.maps.forget()
+        for server in running:
+            if server.get("mods"):
+                task = asyncio.create_task(self.supervisor.restart(server["key"]))
+                self._restarts.add(task)
+                task.add_done_callback(self._restarts.discard)
 
     async def advertise_turn(self) -> None:
         """Tell Main Server the relay or NAT traversal is on or off without dropping the game servers."""

@@ -243,10 +243,22 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         for address, local in (("127.0.0.1", True), ("203.0.113.7", False)):
             with self.subTest(address), tempfile.TemporaryDirectory() as tmp:
                 link = Link(config_mod.Config(data_dir=Path(tmp)))
-                seen = asyncio.Event()
+                link.maps.mods = [{"id": "arena"}]      # from the Main Server before
+                seen, restarted = asyncio.Event(), []
+
+                async def restart(key):
+                    restarted.append(key)
+
+                async def nothing(*_):
+                    pass
+
+                link.supervisor = SimpleNamespace(
+                    describe=lambda: [{"key": "a", "mods": []}, {"key": "b", "mods": [{"id": "arena"}]}],
+                    node_stats=dict, relogin_game_servers=nothing, restart=restart)
 
                 class Socket:
                     remote_address = (address, 9010)
+                    send = nothing
 
                     async def __aenter__(self):
                         return self
@@ -266,6 +278,9 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
                     running = asyncio.create_task(link.run())
                     await asyncio.wait_for(seen.wait(), 5)
                     self.assertIs(link.local_main, local)
+                    self.assertEqual(restarted, ["b"] if local else [])
+                    self.assertEqual(Link(link.cfg).maps.mods, [])
+                    self.assertEqual(link.maps.mods == [], local)
                     running.cancel()
 
 
