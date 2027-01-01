@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -38,7 +39,22 @@ def respawn(argv: list[str]) -> int:
             time.sleep(5)
 
 
-async def run(cfg: Config) -> None:
+def _stdin_closed() -> asyncio.Event:
+    """Set once nobody holds the other end of stdin: the Windows service closes it to ask for a clean stop."""
+    closed, loop = asyncio.Event(), asyncio.get_running_loop()
+
+    def watch() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            while sys.stdin.buffer.read(1):
+                pass
+        with contextlib.suppress(RuntimeError):     # the loop has ended already
+            loop.call_soon_threadsafe(closed.set)
+
+    threading.Thread(target=watch, name="stdin", daemon=True).start()
+    return closed
+
+
+async def run(cfg: Config, stop_on_stdin: bool = False) -> None:
     if not Path(cfg.blr_exe).is_file():
         raise SystemExit(f"[game] exe not found: {cfg.blr_exe}")
     if not cfg.allow_unknown_exe:
@@ -48,6 +64,7 @@ async def run(cfg: Config) -> None:
                              "allow_unknown_exe = true under [game] to run it anyway")
     from .navmesh_bundle import apply_navmesh_fixes
     await asyncio.to_thread(apply_navmesh_fixes, cfg.blr_exe)
+    stop = _stdin_closed() if stop_on_stdin else asyncio.Event()
     pub_hex, _ = ensure(cfg.data_dir)
     onboard_code = code_for(pub_hex)
     if not cfg.public_host:
@@ -70,18 +87,21 @@ async def run(cfg: Config) -> None:
     link.turn = turn
     panel = Panel(cfg, supervisor, link)
     await panel.start()
-    work = asyncio.ensure_future(asyncio.gather(link.run(), supervisor.run()))
+    work = asyncio.ensure_future(asyncio.gather(link.run(), supervisor.run(), link.maps.run()))
     restart = asyncio.ensure_future(link.restart.wait())
+    stopped = asyncio.ensure_future(stop.wait())
     exit_code = 0
     try:
-        await asyncio.wait({work, restart}, return_when=asyncio.FIRST_COMPLETED)
-        if restart.done():
+        await asyncio.wait({work, restart, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        if stopped.done():
+            logger.info("stopping the node")
+        elif restart.done():
             logger.warning("restarting the node")
             exit_code = RESTART_EXIT_CODE
         else:
             work.result()
     finally:
-        for task in (work, restart):
+        for task in (work, restart, stopped):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task

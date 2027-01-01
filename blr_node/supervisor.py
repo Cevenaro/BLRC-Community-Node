@@ -11,6 +11,7 @@ from typing import Awaitable, Callable
 
 from . import config as config_mod
 from . import crashlog
+from . import custom_maps
 from . import log
 from .catalog import find_map, find_mode, launch_options_key, launch_url, map_by_index, same_map, validate_rotation
 from .config import Config, ServerSpec
@@ -119,6 +120,13 @@ class Slot:
             return self.coming()[2]
         return self.spec.mutators_after(0) if self.held_mutators is None else self.held_mutators
 
+    def _map_names(self) -> list[str]:
+        """Every map this server plays, with the one still loaded after an edit took it out of the rotation."""
+        return [*(self.spec.maps or [self.spec.map]), self.spec.map, self.pending_map, self.snapshot.level]
+
+    def unapproved_maps(self) -> list[str]:
+        return custom_maps.unapproved(self._map_names())
+
     def describe(self, stale_after: float = 10.0) -> dict:
         s = self.snapshot
         online = [t.state for t in self.players.values() if t.left is None]
@@ -143,6 +151,7 @@ class Slot:
                 "min_level": self.spec.min_level, "max_level": self.spec.max_level,
                 "maps": list(self.spec.maps or [self.spec.map]),
                 "modes": list(self.spec.modes or [self.spec.mode]),
+                "mods": custom_maps.mods_of(self._map_names()), "unapproved_maps": self.unapproved_maps(),
                 "repeat_maps": self.spec.repeat_maps, "repeat_modes": self.spec.repeat_modes,
                 "players": len(online), "bots": s.bots, "max_players": self.spec.max_players,
                 "configured_bots": self.spec.bots, "bot_difficulty": self.spec.bot_difficulty,

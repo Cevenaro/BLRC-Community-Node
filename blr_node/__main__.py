@@ -1,6 +1,7 @@
 """blr-node: runs BLR.exe dedicated servers and reports them to a BLRC Main Server.
 
   python -m blr_node run [--respawn]     connect to Main Server and supervise configured game servers
+  python -m blr_node service ...         install, remove or run the node as a Windows service (see service.py)
   python -m blr_node build-client ...    copy a trimmed dedicated-server client (~0.9 GB) from a full Live depot
   python -m blr_node request ...         request onboarding on Main Server; prints this node's 8-char code
   python -m blr_node probe [map] [mode]  boot one local server without Main Server and print its state
@@ -59,13 +60,13 @@ def _build_client(args) -> None:
 
 def _probe_all(cfg: config_mod.Config, args) -> None:
     """Boots each map in turn (one game server at a time) and prints PASS/FAIL with load time and RAM."""
-    from .catalog import MAPS
+    from .catalog import all_maps
     from .game.process import GameProcess
     exe = Path(args.exe or cfg.blr_exe)
     port = cfg.port_range[0]
     wanted = {m.lower() for m in args.maps} if args.maps else None
     failed = 0
-    for info in MAPS:
+    for info in all_maps():
         if wanted and info.package.lower() not in wanted and info.provider.lower() not in wanted:
             continue
         spec = ServerSpec(name="probe", map=info.package, mode=args.mode, bots=4)
@@ -126,6 +127,15 @@ def main() -> None:
     run_cmd = sub.add_parser("run")
     run_cmd.add_argument("--respawn", action="store_true",
                          help="restart the node automatically if it exits unexpectedly")
+    run_cmd.add_argument("--stop-on-stdin", action="store_true", help="stop when stdin closes (the Windows service)")
+    service = sub.add_parser("service", help="the node as a Windows service")
+    service.add_argument("action", choices=("install", "uninstall", "run"))
+    service.add_argument("--home", required=True, help="folder with config.toml, data, logs and client")
+    service.add_argument("--source", default="", help="install: the game's 'Live' folder to copy the server files from")
+    service.add_argument("--main", default="", help="install: Main Server address")
+    service.add_argument("--user-sid", default="", help="install: who may start and stop it without administrator rights")
+    service.add_argument("--setup-code-stdin", action="store_true", help="install: read the page's setup code from stdin")
+    service.add_argument("--delete-data", action="store_true", help="uninstall: also delete the settings and the key")
     ask = sub.add_parser("request", help="request onboarding on Main Server; prints a short code and waits")
     ask.add_argument("--main", default="", help="Main Server node API (default ws://127.0.0.1:9010/node)")
     ask.add_argument("--name", required=True)
@@ -177,6 +187,9 @@ def main() -> None:
         else:
             print(f"approved as '{res.get('name') or args.name}'")
         return
+    if args.command == "service":
+        from .service import main as service_main
+        sys.exit(service_main(args))
     if args.command == "run" and args.respawn:
         from .agent import respawn
         sys.exit(respawn(["-c", args.config, "run"]))
@@ -195,7 +208,7 @@ def main() -> None:
     else:
         from .agent import run
         try:
-            asyncio.run(run(cfg))
+            asyncio.run(run(cfg, stop_on_stdin=args.stop_on_stdin))
         except KeyboardInterrupt:
             pass
 

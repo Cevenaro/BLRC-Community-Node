@@ -14,6 +14,7 @@ from pathlib import Path
 from .. import config as config_mod
 from .. import log
 from ..config import DEFAULT_MAIN
+from ..custom_maps import listed
 from ..release import RELEASE
 from .auth import COOKIE, SESSION_IDLE, PanelStore, password_problem
 
@@ -66,7 +67,9 @@ class Panel:
             return False
         bound = self._server.sockets[0].getsockname()[1]
         logger.info(f"panel listening on http://{host}:{bound}")
-        if code:
+        if code and self.store.setup_code_chosen():
+            logger.info("panel waits for its owner; the installer has the setup code")
+        elif code:
             logger.info(f"panel setup code: {code}  (open the page and enter it once; it is not a game password)")
         elif not DIST.is_dir():
             logger.warning(f"panel has no UI build at {DIST}; /api works, the page does not")
@@ -165,7 +168,7 @@ class Panel:
 
     async def _api(self, req: dict):
         method, path = req["method"], req["path"]
-        public = method == "GET" and path == "/api/auth/status"
+        public = method == "GET" and path in ("/api/auth/status", "/api/health")
         if not public:
             if path.startswith("/api/setup/") or path == "/api/auth/login":
                 pass
@@ -176,6 +179,8 @@ class Panel:
                 req["user"] = user
         if path == "/api/auth/status" and method == "GET":
             return self._ok(self._status(req), req)
+        if path == "/api/health" and method == "GET":
+            return self._ok(self._health())
         if path == "/api/setup/verify" and method == "POST":
             return self._ok(self._setup_verify(req))
         if path == "/api/setup/owner" and method == "POST":
@@ -199,7 +204,7 @@ class Panel:
         if path == "/api/rotation" and method == "PUT":
             return self._ok(await self._set_rotation(req))
         if path == "/api/catalog" and method == "GET":
-            return self._ok(self._catalog())
+            return self._ok(await self._catalog())
         if path == "/api/settings" and method == "GET":
             return self._ok(self._settings())
         if path == "/api/settings" and method == "PUT":
@@ -246,6 +251,16 @@ class Panel:
         return {"setup_complete": self.store.setup_complete(),
                 "user": {"username": name, "role": "owner"} if name else None,
                 "version": RELEASE}
+
+    def _health(self) -> dict:
+        """For the launcher, without signing in: only what the in-game server browser shows about this node anyway."""
+        servers = self.supervisor.describe() if self.supervisor is not None else []
+        return {"version": RELEASE, "name": self.cfg.name, "setup_complete": self.store.setup_complete(),
+                "onboarded": bool(getattr(self.link, "onboarded", False)),
+                "connected": getattr(self.link, "_ws", None) is not None,
+                "servers_running": sum(1 for s in servers if s.get("state") == "running"),
+                "servers_total": len(servers),
+                "players_online": sum(int(s.get("players") or 0) for s in servers)}
 
     def _setup_verify(self, req: dict) -> dict:
         if self.store.setup_complete():
@@ -324,9 +339,12 @@ class Panel:
         return {"servers": [asdict(s) for s in self.supervisor.cfg.servers],
                 "max_servers": self.cfg.max_servers}
 
-    def _catalog(self) -> dict:
+    async def _catalog(self) -> dict:
         from ..catalog import catalog_payload
-        return catalog_payload()
+        library = getattr(self.link, "maps", None)
+        if library is not None:      # a map pack copied in a moment ago shows up when the editor opens
+            await asyncio.to_thread(library.rescan)
+        return {**catalog_payload(), "problems": list(library.problems) if library is not None else []}
 
     def _turn_status(self) -> dict:
         turn = getattr(self.link, "turn", None)
@@ -409,7 +427,7 @@ class Panel:
         ws = getattr(self.link, "_ws", None)
         if ws is not None and self.supervisor is not None:
             with contextlib.suppress(Exception):
-                await ws.send(json.dumps({"type": "heartbeat", "servers": self.supervisor.describe(),
+                await ws.send(json.dumps({"type": "heartbeat", "servers": listed(self.supervisor.describe()),
                                           "node": {**self.supervisor.node_stats(),
                                                    "outbox": self.link.outbox.stats(),
                                                    "dlc": self.link.dlc.scan(),
@@ -659,13 +677,16 @@ class Panel:
 
     async def _dlc_rescan(self) -> dict:
         store = self._dlc_store()
+        library = getattr(self.link, "maps", None)
+        if library is not None:
+            await library.refresh()
         compact = await asyncio.to_thread(store.scan, False)
         ws = getattr(self.link, "_ws", None)
         if ws is not None and self.supervisor is not None:
             with contextlib.suppress(Exception):
                 await ws.send(json.dumps({
                     "type": "heartbeat",
-                    "servers": self.supervisor.describe(),
+                    "servers": listed(self.supervisor.describe()),
                     "node": {
                         **self.supervisor.node_stats(),
                         "outbox": self.link.outbox.stats(),

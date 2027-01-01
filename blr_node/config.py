@@ -331,6 +331,8 @@ class Config:
     turn_max_peers: int = 8
     turn_advertised: dict = field(default_factory=dict)
     tier: str = "community"
+    # Ed25519 public keys (base64) that may sign an approved custom map.
+    map_publisher_keys: tuple = ("We/s+4fIQf3EKDRKuCtg25pKtyoi6YP9gMNV8noCC1U=",)
     servers: list[ServerSpec] = field(default_factory=list)
     path: Path = Path("config.toml")
     data_dir: Path = Path("data")
@@ -545,6 +547,8 @@ def load(path: str | Path) -> Config:
                            for s in json.loads(servers_file.read_text(encoding="utf-8"))]
         except (json.JSONDecodeError, TypeError, ValueError) as ex:
             raise SystemExit(f"{servers_file} is damaged ({ex}); fix or delete it to fall back to config.toml")
+    from .custom_maps import register
+    register(cfg.blr_exe)   # before a rotation is checked, or its custom maps would be dropped as unknown
     for s in cfg.servers:
         s.heal_compatibility()
     token_file = cfg.data_dir / "token"

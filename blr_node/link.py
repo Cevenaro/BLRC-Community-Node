@@ -17,6 +17,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from . import __version__, log
 from .config import Config, validate_bot_difficulty
+from .custom_maps import MapLibrary, listed
 from .dlc import DlcStore, NodeDlcError, is_fs_lock_error
 from .fsutil import atomic_write
 from .identity_sync import IdentitySync
@@ -273,6 +274,7 @@ class Link:
         self._request_ids = itertools.count(1)
         self._order_lock = asyncio.Lock()
         self.dlc = DlcStore.from_config(cfg)
+        self.maps = MapLibrary(cfg)
         self.restart = asyncio.Event()
         self._dlc_restart_task: asyncio.Task | None = None
 
@@ -346,6 +348,14 @@ class Link:
         finally:
             self._requests.pop(req, None)
 
+    def reported(self) -> list[dict]:
+        """The servers the Main Server hears about: not the ones with a custom map that is not approved."""
+        return listed(self.supervisor.describe()) if self.supervisor is not None else []
+
+    def _unlisted(self, key: str) -> bool:
+        slot = getattr(self.supervisor, "slots", {}).get(key)
+        return slot is not None and bool(slot.unapproved_maps())
+
     async def emit(self, message: dict) -> None:
         holder = str(message.get("key", ""))   # the game server: one holder per server the player is on
         if message["type"] == "player_left":
@@ -354,6 +364,8 @@ class Link:
             self.tickets.hold(int(message.get("user_id") or 0), holder)
         elif message["type"] == "server_stopped":
             self.tickets.release_holder(holder)
+        if self._unlisted(holder) and message["type"] != "server_stopped":
+            return   # the Main Server does not know this server, and nothing played on it is paid
         reliable = message["type"] in RELIABLE
         if reliable:
             self.outbox.add(message)  # on disk before anything is sent (a storage fault is contained there)
@@ -379,7 +391,7 @@ class Link:
         while True:
             try:
                 async with _connect(self.cfg) as ws:
-                    welcome = await _handshake(ws, self.cfg, self.supervisor.describe() if self.supervisor else [],
+                    welcome = await _handshake(ws, self.cfg, self.reported(),
                                                self.dlc.scan(), self.identity.proposal())
                     if welcome.get("type") != "welcome":
                         raise ConnectionError(welcome.get("error", "no welcome"))
@@ -393,7 +405,7 @@ class Link:
                     self._ws = ws
                     self.note_up()
                     if self.supervisor is not None:
-                        await ws.send(json.dumps({"type": "heartbeat", "servers": self.supervisor.describe(),
+                        await ws.send(json.dumps({"type": "heartbeat", "servers": self.reported(),
                                                   "node": {**self.supervisor.node_stats(),
                                                            "outbox": self.outbox.stats(),
                                                            "dlc": self.dlc.scan(),
@@ -455,7 +467,7 @@ class Link:
         ws = self._ws
         if ws is None:
             return
-        servers = self.supervisor.describe() if self.supervisor is not None else []
+        servers = self.reported()
         dlc = self.dlc.scan() if self.dlc is not None else {}
         try:
             await ws.send(json.dumps(_hello(self.cfg, servers, dlc, self.identity.proposal())))
@@ -478,7 +490,7 @@ class Link:
     async def _heartbeat(self, ws: ClientConnection) -> None:
         while True:
             await asyncio.sleep(self.cfg.heartbeat)
-            await ws.send(json.dumps({"type": "heartbeat", "servers": self.supervisor.describe(),
+            await ws.send(json.dumps({"type": "heartbeat", "servers": self.reported(),
                                       "node": {**self.supervisor.node_stats(), "outbox": self.outbox.stats(),
                                                "dlc": self.dlc.scan(),
                                                "remote_control": self.cfg.remote_control_enabled()}}))
