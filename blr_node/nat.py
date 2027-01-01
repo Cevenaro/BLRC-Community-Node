@@ -13,14 +13,15 @@ import socket
 import threading
 import time
 from ctypes import c_char_p, c_int, c_size_t, c_uint16, c_void_p
+from pathlib import Path
 from typing import Awaitable, Callable
 
 from . import log
 from .config import Config
-from .turn import child_path
 
 logger = log.get("Nat")
 
+JUICE = Path(__file__).resolve().parent.parent / "native" / "juice.dll"
 SIGNALS = ("ice", "candidate", "ice_done")
 STUN_HOST, STUN_PORT = "stun.cloudflare.com", 3478   # only tells this PC its own public address
 JUICE_SHA256 = "480ebe75f67f2458a10cd90b28ed0c198b79356e6d6f6ac474a871462e211c54"
@@ -52,13 +53,11 @@ def library():
     """juice.dll, loaded once. Raises OSError when it is missing or not the file this was written for."""
     global _library
     if _library is None:
-        child = child_path()
-        if child is None:
+        if not JUICE.is_file():
             raise OSError("native/juice.dll is missing")
-        path = child.with_name("juice.dll")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != JUICE_SHA256:
+        if hashlib.sha256(JUICE.read_bytes()).hexdigest() != JUICE_SHA256:
             raise OSError("native/juice.dll is not the expected file")
-        _library = bind(ctypes.CDLL(str(path)))
+        _library = bind(ctypes.CDLL(str(JUICE)))
     return _library
 
 

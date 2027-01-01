@@ -1,4 +1,4 @@
-"""Embedded v1.40 bot navmesh pathing fixes applied to stock map folders on node startup (same pattern as turn_bundle.py)."""
+"""Embedded v1.40 bot navmesh pathing fixes applied to stock map folders on node startup."""
 from __future__ import annotations
 
 import base64

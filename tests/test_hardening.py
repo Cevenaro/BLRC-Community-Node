@@ -137,8 +137,7 @@ class SerialOrders(unittest.IsolatedAsyncioTestCase):
 
     def test_reads_and_kicks_are_not_serialized(self):
         self.assertEqual(SERIAL_ORDERS, {"configure_server", "reset_match", "restart_server", "set_servers",
-                                         "dlc_chunk", "dlc_apply", "dlc_remove",
-                                         "turn_grant"})
+                                         "dlc_chunk", "dlc_apply", "dlc_remove"})
 
 
 class Files(unittest.TestCase):

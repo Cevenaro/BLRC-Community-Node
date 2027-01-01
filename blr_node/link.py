@@ -34,7 +34,7 @@ ONBOARD_LOCK_SECONDS = 600
 # Events that must reach the Main Server: written to the outbox file, resent until the Main Server acks them.
 RELIABLE = {"match_end"}
 # Orders that restart or reconfigure servers: executed one at a time, in arrival order.
-SERIAL_ORDERS = {"configure_server", "reset_match", "restart_server", "set_servers", "turn_grant",
+SERIAL_ORDERS = {"configure_server", "reset_match", "restart_server", "set_servers",
                  "dlc_chunk", "dlc_apply", "dlc_remove"}
 WS_MAX_SIZE = 16 * 2 ** 20                           # a trimmed DLC zip (base64) travels in one message
 OUTBOX_MAX = 500
@@ -156,14 +156,13 @@ def _connect(cfg: Config):
 # (match counter); the Main Server only pays reports that have them (checked against that match's participants).
 # 4: private node software updates; not part of the community node, so it does not list those orders.
 # 5: match_end players carry `counters` (Kill, Assist, and any FoxScoring event the node can read).
-# 6: hello may include `turn` (STUN/TURN beside the game servers). `turn_grant` adds short-lived credentials.
+# 6: relay for player-hosted matches; not part of the community node, so it does not list that order.
 PROTOCOL = 6
 # Bounded remote-control orders. Main Server can configure existing servers, reset matches, kick players, and
 # inspect logs/config when the node has opted in — it can never create or delete server instances remotely.
 ORDERS = ["kick", "configure_server", "reset_match", "restart_server", "get_config", "set_servers", "tail_log",
           "get_bots", "set_bots",
-          "dlc_chunk", "dlc_apply", "dlc_remove", "dlc_status",
-          "turn_grant"]
+          "dlc_chunk", "dlc_apply", "dlc_remove", "dlc_status"]
 REMOTE_ORDERS = {"kick", "configure_server", "reset_match", "restart_server", "get_config", "set_servers", "tail_log",
                  "get_bots", "set_bots",
                  "dlc_chunk", "dlc_apply", "dlc_remove", "dlc_status"}
@@ -175,7 +174,7 @@ def _hello(cfg: Config, servers: list[dict], dlc: dict | None = None,
             "public_host": cfg.public_host, "version": __version__, "protocol": PROTOCOL, "orders": ORDERS,
             "max_servers": cfg.max_servers, "port_range": list(cfg.port_range), "data_source": cfg.data_source,
             "servers": servers, "remote_control": cfg.remote_control_enabled(),
-            "turn": dict(getattr(cfg, "turn_advertised", {}) or {}), "identity": {"propose": propose or {}}}
+            "identity": {"propose": propose or {}}}
 
 
 async def _handshake(ws: ClientConnection, cfg: Config, servers: list[dict],
@@ -375,7 +374,7 @@ class Link:
         save_nat(self.cfg, enabled)
         if not enabled:
             await self.nat.stop()
-        await self.advertise_turn()
+        await self.advertise()
 
     def _unlisted(self, key: str) -> bool:
         if self.local_main:
@@ -505,8 +504,8 @@ class Link:
                 self._restarts.add(task)
                 task.add_done_callback(self._restarts.discard)
 
-    async def advertise_turn(self) -> None:
-        """Tell Main Server the relay or NAT traversal is on or off without dropping the game servers."""
+    async def advertise(self) -> None:
+        """Tell Main Server that NAT traversal is on or off without dropping the game servers."""
         ws = self._ws
         if ws is None:
             return
@@ -515,7 +514,7 @@ class Link:
         try:
             await ws.send(json.dumps(_hello(self.cfg, servers, dlc, self.identity.proposal())))
         except Exception as ex:
-            logger.warning(f"could not advertise TURN: {ex}")
+            logger.warning(f"could not advertise NAT traversal: {ex}")
 
     async def send_identity(self, *fields: str) -> None:
         """The operator saved name / region / public host: tell the Main Server now, or in the next hello."""
@@ -839,18 +838,6 @@ class Link:
                     m.get("restart"),
                     lambda: self.dlc.remove(bundle_dir),
                 )
-            elif kind == "turn_grant":
-                turn = getattr(self, "turn", None)
-                if turn is None:
-                    raise RuntimeError("this node is not running a TURN server")
-                await turn.add_credentials(
-                    str(m.get("username") or ""),
-                    str(m.get("password") or ""),
-                    int(m.get("quota") or 1),
-                    int(m.get("lifetime_ms") or 0),
-                    user_id=m.get("user_id") or "",
-                )
-                reply["ok"] = True
             elif kind == "kick":
                 logger.info(f"order: kick player {m.get('player_id')} / user {m.get('user_id')} from "
                             f"{m.get('key')}: {m.get('reason', '')}")
