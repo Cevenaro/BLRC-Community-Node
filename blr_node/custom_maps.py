@@ -94,6 +94,39 @@ def parse_map_info(text: str) -> list[dict]:
     return found
 
 
+def _read_folder(folder: Path) -> tuple[dict[str, Path], list[dict]]:
+    """The files of a map folder by lowercase name, and the map sections of its FoxMapInfo.ini."""
+    files = {p.name.lower(): p for p in folder.iterdir() if p.is_file()}
+    infos = [p for n, p in sorted(files.items()) if n.endswith(INI_SUFFIX) and p.stat().st_size <= MAX_INI_BYTES]
+    return files, [s for p in infos for s in parse_map_info(_decode(p.read_bytes()))]
+
+
+def _custom_folders(pcconsole: Path) -> list[Path]:
+    """Every folder that is not part of the game."""
+    return [p for p in sorted(pcconsole.iterdir(), key=lambda p: p.name.lower())
+            if not p.name.startswith(".") and p.name.lower() not in STOCK_DLC_LOWER | RESERVED_INVALID_DIRS and p.is_dir()]
+
+
+def _builtin_names() -> set[str]:
+    return {n.lower() for m in catalog.MAPS for n in (m.package, m.provider)}
+
+
+def map_folders(pcconsole: Path | None) -> list[str]:
+    """The folders that add a map to the game, also the ones that cannot be used. Each map that the game loads gets a
+    number, so a game server loads only the folders it needs."""
+    if pcconsole is None or not pcconsole.is_dir():
+        return []
+    builtin, found = _builtin_names(), []
+    for folder in _custom_folders(pcconsole):
+        try:
+            sections = _read_folder(folder)[1]
+        except (OSError, UnicodeError):
+            continue
+        if any(not {s["package"].lower(), s["provider"].lower()} & builtin for s in sections):
+            found.append(folder.name)
+    return found
+
+
 def _display_name(text: str, package: str) -> str:
     text = "".join(c for c in text if c.isprintable()).strip()
     return package if not text or "<" in text else text[:40]     # <Strings:...> is a key of a localization file
@@ -105,16 +138,12 @@ def scan(pcconsole: Path | None) -> tuple[list[CustomMap], list[str]]:
     problems: list[str] = []
     if pcconsole is None or not pcconsole.is_dir():
         return maps, problems
-    builtin = {n.lower() for m in catalog.MAPS for n in (m.package, m.provider)}
+    builtin = _builtin_names()
     taken: dict[str, str] = {}
-    for folder in sorted(pcconsole.iterdir(), key=lambda p: p.name.lower()):
+    for folder in _custom_folders(pcconsole):
         name = folder.name
-        if name.startswith(".") or name.lower() in STOCK_DLC_LOWER | RESERVED_INVALID_DIRS or not folder.is_dir():
-            continue
         try:
-            files = {p.name.lower(): p for p in folder.iterdir() if p.is_file()}
-            infos = [p for n, p in sorted(files.items()) if n.endswith(INI_SUFFIX) and p.stat().st_size <= MAX_INI_BYTES]
-            sections = [s for p in infos for s in parse_map_info(_decode(p.read_bytes()))]
+            files, sections = _read_folder(folder)
         except (OSError, UnicodeError) as ex:
             problems.append(f"{name}: cannot be read ({ex})")
             continue
@@ -140,10 +169,10 @@ def scan(pcconsole: Path | None) -> tuple[list[CustomMap], list[str]]:
 
 def register(blr_exe: str | Path) -> None:
     """Puts the maps in the catalog before anything checks a rotation. MapLibrary adds what is approved later."""
-    catalog.CUSTOM_MAPS[:] = scan(_pcconsole(blr_exe))[0]
+    catalog.CUSTOM_MAPS[:] = scan(pcconsole_of(blr_exe))[0]
 
 
-def _pcconsole(blr_exe: str | Path) -> Path | None:
+def pcconsole_of(blr_exe: str | Path) -> Path | None:
     root = live_root_from_exe(blr_exe)
     return root / "FoxGame" / "DLC" / "PCConsole" if root is not None else None
 
@@ -254,7 +283,7 @@ class MapLibrary:
             self._rescan()
 
     def _rescan(self) -> None:
-        root = _pcconsole(self.cfg.blr_exe)
+        root = pcconsole_of(self.cfg.blr_exe)
         maps, problems = scan(root)
         by_folder: dict[str, tuple[dict | None, str]] = {}
         for folder in {m.folder for m in maps}:
@@ -276,6 +305,13 @@ class MapLibrary:
         for problem in sorted(set(problems) - self._said):
             logger.warning(problem)
         self._said = notes | set(problems)
+
+    async def prepare(self) -> None:
+        """Before the first game server starts: what is approved decides which maps it loads."""
+        if (self.cfg.data_dir / LIST_FILE).exists() or not catalog.CUSTOM_MAPS:
+            await asyncio.to_thread(self.rescan)
+        else:
+            await self.refresh()
 
     async def refresh(self) -> None:
         """Gets the approved list, then reads the folder. Without an answer the last list stays in use."""
@@ -326,10 +362,29 @@ def unapproved(names) -> list[str]:
     return [m.name for m in _custom(names) if not m.approved]
 
 
-def mods_of(names) -> list[dict]:
-    """The approved mods behind `names`, as the Main Server wants them in a server report."""
+def folders_of(names) -> list[str]:
+    """The map folders that a server with these maps loads, in this order."""
+    return list(dict.fromkeys(m.folder for m in _custom(names)))
+
+
+def _maps_in(folders) -> list[CustomMap]:
+    return [m for folder in folders for m in catalog.CUSTOM_MAPS if m.folder == folder]
+
+
+def names_in(folders) -> list[str]:
+    return [m.name for m in _maps_in(folders)]
+
+
+def unapproved_in(folders) -> list[str]:
+    """Display names of the maps in these folders that keep a server out of the in-game browser."""
+    return [m.name for m in _maps_in(folders) if not m.approved]
+
+
+def mods_of(folders) -> list[dict]:
+    """The approved mods in these folders, as the Main Server wants them in a server report. The order is the order in
+    which the game server loaded them: players load the same list, and the order gives each map its number."""
     return [{"id": i, "version": v} for i, v in dict.fromkeys(
-        (m.mod_id, m.mod_version) for m in _custom(names) if m.approved)]
+        (m.mod_id, m.mod_version) for m in _maps_in(folders) if m.approved)]
 
 
 def listed(servers: list[dict]) -> list[dict]:
