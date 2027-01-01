@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import struct
 import threading
+import time
 from ctypes import wintypes as w
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -16,10 +17,27 @@ k32.WaitForSingleObject.restype = w.DWORD
 k32.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
 k32.FlushInstructionCache.argtypes = [w.HANDLE, ctypes.c_void_p, ctypes.c_size_t]
 
+_EnumWindowsProc = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.EnumWindows.argtypes = [_EnumWindowsProc, w.LPARAM]
+user32.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+user32.IsWindowVisible.argtypes = [w.HWND]
+user32.ShowWindow.argtypes = [w.HWND, ctypes.c_int]
+user32.GetWindowLongW.argtypes = [w.HWND, ctypes.c_int]
+user32.SetWindowLongW.argtypes = [w.HWND, ctypes.c_int, w.LONG]
+user32.SetWindowPos.argtypes = [w.HWND, w.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.UINT]
+
 CREATE_SUSPENDED = 0x4
 CREATE_NO_WINDOW = 0x08000000
 STARTF_USESHOWWINDOW = 0x1
 SW_HIDE = 0
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x80
+WS_EX_APPWINDOW = 0x40000
+WS_EX_NOACTIVATE = 0x08000000
+SWP_HIDE_IN_PLACE = 0x1 | 0x4 | 0x10 | 0x20 | 0x80  # NOSIZE | NOZORDER | NOACTIVATE | FRAMECHANGED | HIDEWINDOW
+OFF_SCREEN = -32000
+HIDE_FAST_SECONDS = 60.0  # the game makes its windows while it starts
 PAGE_EXECUTE_READWRITE = 0x40
 MEM_COMMIT_RESERVE = 0x3000
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
@@ -98,6 +116,35 @@ def _check(ok, what: str):
     return ok
 
 
+def windows_of(pid: int) -> list[int]:
+    """Top-level windows of a process, hidden ones included."""
+    found = []
+
+    def visit(hwnd, _):
+        owner = w.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid:
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(_EnumWindowsProc(visit), 0)
+    return found
+
+
+def hide_windows(pid: int) -> None:
+    """Hides the windows of a process and keeps them off the taskbar, as the launcher does for the matches it hosts."""
+    for hwnd in windows_of(pid):
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        wanted = style & ~WS_EX_APPWINDOW | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        visible = user32.IsWindowVisible(hwnd)
+        if not visible and style == wanted:
+            continue
+        if visible:
+            user32.ShowWindow(hwnd, SW_HIDE)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, wanted)
+        user32.SetWindowPos(hwnd, None, OFF_SCREEN, OFF_SCREEN, 0, 0, SWP_HIDE_IN_PLACE)
+
+
 _job = None
 
 
@@ -120,6 +167,8 @@ class Process:
         self.pid = pid
         self._thread = thread
         self._tls = threading.local()
+        self._hidden = False
+        self._ended = threading.Event()
 
     @classmethod
     def launch_suspended(cls, exe: str, args: str, cwd: str, hidden: bool = True) -> "Process":
@@ -141,7 +190,9 @@ class Process:
             k32.CloseHandle(pi.hThread)
             k32.CloseHandle(pi.hProcess)
             raise WinError(f"AssignProcessToJobObject failed ({error}); refusing to run an unsupervised BLR.exe")
-        return cls(pi.hProcess, pi.dwProcessId, pi.hThread)
+        proc = cls(pi.hProcess, pi.dwProcessId, pi.hThread)
+        proc._hidden = hidden
+        return proc
 
     @classmethod
     def open(cls, pid: int) -> "Process":
@@ -155,6 +206,14 @@ class Process:
             k32.CloseHandle(w.HANDLE(thread))
             if previous == 0xFFFFFFFF:
                 raise WinError(f"ResumeThread failed ({error})")
+            if self._hidden:
+                threading.Thread(target=self._keep_hidden, name=f"hide-{self.pid}", daemon=True).start()
+
+    def _keep_hidden(self) -> None:
+        """SW_HIDE at launch is not enough: the game shows its windows itself, small white bars in a corner of the screen."""
+        fast_until = time.monotonic() + HIDE_FAST_SECONDS
+        while not self._ended.wait(0.05 if time.monotonic() < fast_until else 1.0) and self.alive():
+            hide_windows(self.pid)
 
     def alive(self) -> bool:
         code = w.DWORD()
@@ -182,6 +241,7 @@ class Process:
             raise WinError(f"process {self.pid} did not exit within {wait:.0f}s after TerminateProcess")
 
     def close(self) -> None:
+        self._ended.set()
         if self._thread:
             k32.CloseHandle(w.HANDLE(self._thread))
             self._thread = None

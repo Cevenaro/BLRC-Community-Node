@@ -32,6 +32,68 @@ def spawn_suspended() -> "win32.Process":
     return win32.Process.launch_suspended(exe, args, os.getcwd(), hidden=True)
 
 
+# Like the game: makes a window, shows it itself, and shows it again later.
+SHOWS_A_WINDOW = """
+import ctypes, time
+u = ctypes.WinDLL('user32')
+u.CreateWindowExW.restype = ctypes.c_void_p
+hwnd = ctypes.c_void_p(u.CreateWindowExW(0x40000, 'STATIC', 'bar', 0xCF0000, 0, 0, 160, 40, None, None, None, None))
+msg = ctypes.create_string_buffer(64)
+shown = 0
+while True:
+    if time.monotonic() - shown > 1:
+        shown = time.monotonic()
+        u.ShowWindow(hwnd, 5)
+        u.ShowWindow(hwnd, 5)
+    while u.PeekMessageW(msg, None, 0, 0, 1):
+        u.DispatchMessageW(msg)
+    time.sleep(0.01)
+"""
+
+
+@unittest.skipUnless(WINDOWS, "Win32 only")
+class HiddenWindowTests(unittest.TestCase):
+    def launch(self, folder: str) -> "win32.Process":
+        script = Path(folder) / "window.py"
+        script.write_text(SHOWS_A_WINDOW, encoding="utf-8")
+        # Not the python.exe of a virtual environment: that one starts a second process, which has the window.
+        exe = getattr(sys, "_base_executable", sys.executable)
+        p = win32.Process.launch_suspended(exe, f'"{script}"', folder, hidden=True)
+        self.addCleanup(p.close)
+        self.addCleanup(p.terminate)
+        p.resume()
+        return p
+
+    def visible(self, p) -> list[bool]:
+        """Whether a window was on the screen, looked at every 10 ms for 4 seconds after it was made."""
+        end = time.monotonic() + 30
+        while not win32.windows_of(p.pid):
+            self.assertLess(time.monotonic(), end, "no window")
+            time.sleep(0.01)
+        seen, end = [], time.monotonic() + 4
+        while time.monotonic() < end:
+            seen.append(any(win32.user32.IsWindowVisible(h) for h in win32.windows_of(p.pid)))
+            time.sleep(0.01)
+        return seen
+
+    def test_a_window_the_game_shows_itself_is_hidden(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            p = self.launch(folder)
+            seen = self.visible(p)
+            self.assertLess(sum(seen) / len(seen), 0.2)
+            time.sleep(0.2)
+            win32.hide_windows(p.pid)
+            for hwnd in win32.windows_of(p.pid):
+                style = win32.user32.GetWindowLongW(hwnd, win32.GWL_EXSTYLE)
+                self.assertTrue(style & win32.WS_EX_TOOLWINDOW)
+                self.assertFalse(style & win32.WS_EX_APPWINDOW, "still on the taskbar")
+
+    def test_hiding_at_launch_alone_is_not_enough(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, \
+                mock.patch.object(win32, "hide_windows"):
+            self.assertTrue(any(self.visible(self.launch(folder))))
+
+
 @unittest.skipUnless(WINDOWS, "Win32 only")
 class ProcessTests(unittest.TestCase):
     def setUp(self):
