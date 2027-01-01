@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import os
+import random
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+REPLACE_TRIES = 20
 
 
 def current_sid() -> str:
@@ -74,15 +77,15 @@ def atomic_write(path: Path, text: str, private: bool = False) -> None:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        for attempt in range(8):
+        for attempt in range(REPLACE_TRIES):
             try:
                 os.replace(tmp, path)
                 break
             except PermissionError:
-                # Windows: another writer is replacing the same target right now
-                if attempt == 7:
+                # Windows: another writer is replacing the same target right now. Random, so that they don't meet again.
+                if attempt == REPLACE_TRIES - 1:
                     raise
-                time.sleep(0.05 * (attempt + 1))
+                time.sleep(random.uniform(0.01, 0.15))
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
