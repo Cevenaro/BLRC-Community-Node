@@ -10,6 +10,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -85,7 +86,7 @@ class PanelAuth(unittest.IsolatedAsyncioTestCase):
             root = Path(tmp)
             cfg = Config(path=root / "config.toml", data_dir=root / "data")
             cfg.panel_host, cfg.panel_port, cfg.name = "127.0.0.1", 0, "test-node"
-            panel = Panel(cfg, supervisor=None, link=object())
+            panel = Panel(cfg, supervisor=None, link=Link(cfg))
             self.assertTrue(await panel.start())
             port = panel._server.sockets[0].getsockname()[1]
             base = f"http://127.0.0.1:{port}"
@@ -122,6 +123,19 @@ class PanelAuth(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status, 200, settings)
                 self.assertTrue(settings["turn"]["enabled"])
                 self.assertIn("enabled = true", (root / "config.toml").read_text(encoding="utf-8"))
+
+                with mock.patch("blr_node.nat.library"):
+                    status, _, settings = await asyncio.to_thread(
+                        _call, base, "PUT", "/api/settings", {"nat_enabled": True}, cookie)
+                self.assertEqual(status, 200, settings)
+                self.assertTrue(settings["nat"]["enabled"])
+                self.assertIn("[nat]\nenabled = true", (root / "config.toml").read_text(encoding="utf-8"))
+                _, _, health = await asyncio.to_thread(_call, base, "GET", "/api/health")
+                self.assertEqual(health["nat"], {"enabled": True, "supported": False, "error": "", "players": 0})
+                with mock.patch("blr_node.nat.library", side_effect=OSError("gone")):
+                    status, _, refused = await asyncio.to_thread(
+                        _call, base, "PUT", "/api/settings", {"nat_enabled": True}, cookie)
+                self.assertEqual(status, 400, refused)
 
                 pw_code, pw_headers, _ = await asyncio.to_thread(
                     _call, base, "POST", "/api/auth/password",

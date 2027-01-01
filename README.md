@@ -109,7 +109,7 @@ docker compose logs -f
 On first start, the log prints your **8-character onboarding code** and your one-time **Web Panel setup code**:
 
 ```text
-BLRC Community Node v1.10 (1.07-beta-r6) 'Community Node' (US), code ABCD1234, ...
+BLRC Community Node v1.11 (1.07-beta-r6) 'Community Node' (US), code ABCD1234, ...
 panel listening on http://0.0.0.0:5176
 panel setup code: a1b2c3d4  (open the page and enter it once; it is not a game password)
 ```
@@ -185,13 +185,13 @@ Expand-Archive blrc-community-node-windows.zip "$node\package"
 This copies the server files (~0.9 GB), opens the Windows firewall for the game servers and the browser ping, and starts
 the service `BLRCCommunityNode`, which then starts with Windows. It runs under its own account without administrator
 rights: it can write to `config.toml`, `data`, `logs` and the game's own folders, not to the program or `BLR.exe`. The
-page listens on `127.0.0.1` only. Your router still has to forward the UDP ports.
+page listens on `127.0.0.1` only. Your router has to forward the UDP ports, unless you turn on NAT traversal.
 
 `service install` again repairs or updates it and keeps the settings. `service uninstall --home $node` removes it and
 keeps `config.toml` and `data` (the node's key); add `--delete-data` to remove those too.
 
 `python deploy/package_windows.py` builds the zip on any system. Pushing a tag equal to the version in `VERSION` (such
-as `v1.10`) publishes it.
+as `v1.11`) publishes it.
 
 ---
 
@@ -212,6 +212,7 @@ as `v1.10`) publishes it.
 - **`min_players`:** Human players required in `FoxIntermission` before the match countdown begins (`1` allows solo start; `0` uses the stock default of `2`).
 - **Mutators:** set per lobby, or per match in a playlist, in **Web Panel -> Game servers -> Customise** (gravity, jump, sprint, health, headshots only, forced or disabled weapons, gear, and depot items).
 - **Bot tuning:** `bot_difficulty` is `stock`, `easy`, `normal`, `hard`, or `veteran`. Fine tuning is in `data/bots.toml`, written on the first start with bots.
+- **NAT traversal (optional, off by default):** `[nat] enabled = true` lets players join without port forwarding. The BLRC Launcher has a switch for it. Players need the launcher open, and the Main Server has to support it. Each player is connected directly (ICE, with the same `native/juice.dll`), so a few strict routers and mobile networks can't connect. `stun.cloudflare.com` is asked for this PC's public address.
 - **Player-match relay (optional, off by default):** `[turn] enabled = true` runs a STUN/TURN relay on UDP `3478` and `49152`-`49216`. It uses [libjuice](https://github.com/paullouisageneau/libjuice) 1.7.6 (MPL-2.0, `native/juice.dll`); the small wrapper is `native/turn_child.c`.
 - **Rebuilding the Web Panel UI (Optional):** Pre-built assets are already in `blr_node/panel/dist/`. To rebuild after editing `ui/src/`:
   ```bash

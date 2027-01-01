@@ -4,7 +4,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: blrc-community-node:v1.10
+    image: blrc-community-node:v1.11
     container_name: blrc-community-node
     init: true
     restart: unless-stopped

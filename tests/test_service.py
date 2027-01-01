@@ -170,7 +170,7 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((data["servers_running"], data["servers_total"], data["players_online"]), (1, 2, 3))
         self.assertNotIn("203.0.113.5", body.decode())
         self.assertEqual(set(data), {"version", "name", "setup_complete", "onboarded", "connected", "servers_running",
-                                     "servers_total", "players_online"})
+                                     "servers_total", "players_online", "nat"})
 
 
 if __name__ == "__main__":
