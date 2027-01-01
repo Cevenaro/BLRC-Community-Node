@@ -57,6 +57,7 @@ jobs:
           name: blrc-community-node-windows
           path: dist
 
+      # A pre-release for as long as only the beta launcher installs the node.
       # The launcher looks for this file name in the newest release. gh keeps the release a draft until it is attached.
       - name: Create the release
         env:
@@ -65,4 +66,4 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           gh release create "$TAG" dist/blrc-community-node-windows.zip \
-            --verify-tag --title "BLRC Community Node $TAG" --generate-notes
+            --verify-tag --prerelease --title "BLRC Community Node $TAG" --generate-notes
