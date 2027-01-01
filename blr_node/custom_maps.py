@@ -325,6 +325,13 @@ class MapLibrary:
                 logger.debug(f"no approved list from the Main Server: {ex!r}")
             await asyncio.to_thread(self.rescan)
 
+    async def forget(self) -> None:
+        """Nothing is approved on a Main Server without a list, also not what another one approved before."""
+        async with self._lock:
+            self.mods = []
+            await asyncio.to_thread(atomic_write, self.cfg.data_dir / LIST_FILE, '{"mods": []}')
+            await asyncio.to_thread(self.rescan)
+
     async def run(self) -> None:
         """First with the list saved last time, so an approved server is not hidden while the Main Server is away."""
         fetch = False
