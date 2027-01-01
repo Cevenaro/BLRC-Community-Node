@@ -26,6 +26,9 @@ boot_timeout = 180              # Seconds allowed for DLC mount and initial FoxE
 data_source = "shim"            # Local join-ticket shim on 127.0.0.1:9000-9003 (no game account needed)
 poll = 2.0                      # Seconds between memory state polls
 
+[nat]                           # Players connect through their launcher, without port forwarding. Off: forward the UDP ports.
+enabled = false
+
 [turn]                          # STUN/TURN for player-hosted matches. The panel Settings page switches this.
 enabled = false                 # true only when public_host is reachable and these UDP ports are forwarded
 bind = "0.0.0.0"

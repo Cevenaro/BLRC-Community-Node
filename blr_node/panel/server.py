@@ -260,7 +260,12 @@ class Panel:
                 "connected": getattr(self.link, "_ws", None) is not None,
                 "servers_running": sum(1 for s in servers if s.get("state") == "running"),
                 "servers_total": len(servers),
-                "players_online": sum(int(s.get("players") or 0) for s in servers)}
+                "players_online": sum(int(s.get("players") or 0) for s in servers),
+                "nat": self._nat()}
+
+    def _nat(self) -> dict:
+        nat = getattr(self.link, "nat", None)
+        return nat.describe() if nat is not None else {"enabled": False, "supported": False, "error": "", "players": 0}
 
     def _setup_verify(self, req: dict) -> dict:
         if self.store.setup_complete():
@@ -381,7 +386,8 @@ class Panel:
                 "tier": getattr(self.cfg, "tier", "community"),
                 "remote_control": enabled,
                 "disable_remote_control": not enabled,
-                "turn": self._turn_status()}
+                "turn": self._turn_status(),
+                "nat": self._nat()}
 
     async def _save_settings(self, req: dict) -> dict:
         body = self._json(req)
@@ -422,6 +428,11 @@ class Panel:
             config_mod.save_remote_control_enabled(self.cfg, bool(body.get("remote_control")))
         elif "disable_remote_control" in body:
             config_mod.save_remote_control(self.cfg, bool(body.get("disable_remote_control")))
+        if isinstance(body.get("nat_enabled"), bool) and getattr(self.link, "nat", None):
+            try:
+                await self.link.set_nat(body["nat_enabled"])
+            except ValueError as ex:
+                raise HttpError(400, str(ex)) from ex
         if "turn_enabled" in body:
             await self._apply_turn(bool(body.get("turn_enabled")))
         ws = getattr(self.link, "_ws", None)

@@ -330,6 +330,8 @@ class Config:
     turn_max_allocations: int = 32
     turn_max_peers: int = 8
     turn_advertised: dict = field(default_factory=dict)
+    # Players connect through their launcher instead of an open port (nat.py). Off: the ports have to be forwarded.
+    nat_enabled: bool = False
     tier: str = "community"
     # Ed25519 public keys (base64) that may sign an approved custom map.
     map_publisher_keys: tuple = ("We/s+4fIQf3EKDRKuCtg25pKtyoi6YP9gMNV8noCC1U=",)
@@ -418,6 +420,11 @@ def save_remote_control(cfg: Config, disabled: bool) -> None:
 
 def save_remote_control_enabled(cfg: Config, enabled: bool) -> None:
     save_remote_control(cfg, disabled=not bool(enabled))
+
+
+def save_nat(cfg: Config, enabled: bool) -> None:
+    cfg.nat_enabled = enabled
+    set_toml_key(cfg.path, "nat", "enabled", "true" if enabled else "false")
 
 
 def save_turn(cfg: Config, enabled: bool) -> None:
@@ -523,6 +530,7 @@ def load(path: str | Path) -> Config:
     cfg.shim_user_id = int(shim.get("server_user_id", cfg.shim_user_id))
     cfg.ticket_ttl = float(shim.get("ticket_ttl", cfg.ticket_ttl))
     cfg.ticket_timeout = float(shim.get("ticket_timeout", cfg.ticket_timeout))
+    cfg.nat_enabled = raw.get("nat", {}).get("enabled") is True
     turn = raw.get("turn", {})
     cfg.turn_enabled = bool(turn.get("enabled", cfg.turn_enabled))
     cfg.turn_bind = str(turn.get("bind", cfg.turn_bind) or cfg.turn_bind)

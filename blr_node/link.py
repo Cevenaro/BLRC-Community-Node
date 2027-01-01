@@ -16,11 +16,12 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from . import __version__, log
-from .config import Config, validate_bot_difficulty
+from .config import Config, save_nat, validate_bot_difficulty
 from .custom_maps import MapLibrary, listed
 from .dlc import DlcStore, NodeDlcError, is_fs_lock_error
 from .fsutil import atomic_write
 from .identity_sync import IdentitySync
+from .nat import SIGNALS, NatPipes
 from .shim import Tickets
 
 if TYPE_CHECKING:
@@ -170,7 +171,7 @@ REMOTE_ORDERS = {"kick", "configure_server", "reset_match", "restart_server", "g
 
 def _hello(cfg: Config, servers: list[dict], dlc: dict | None = None,
            propose: dict | None = None) -> dict:
-    return {"type": "hello", "dlc": dlc or {}, "name": cfg.name, "region": cfg.region,
+    return {"type": "hello", "nat": cfg.nat_enabled, "dlc": dlc or {}, "name": cfg.name, "region": cfg.region,
             "public_host": cfg.public_host, "version": __version__, "protocol": PROTOCOL, "orders": ORDERS,
             "max_servers": cfg.max_servers, "port_range": list(cfg.port_range), "data_source": cfg.data_source,
             "servers": servers, "remote_control": cfg.remote_control_enabled(),
@@ -275,6 +276,7 @@ class Link:
         self._order_lock = asyncio.Lock()
         self.dlc = DlcStore.from_config(cfg)
         self.maps = MapLibrary(cfg)
+        self.nat = NatPipes(cfg, self._signal, self._listed_port)
         self.restart = asyncio.Event()
         self._dlc_restart_task: asyncio.Task | None = None
 
@@ -352,6 +354,25 @@ class Link:
         """The servers the Main Server hears about: not the ones with a custom map that is not approved."""
         return listed(self.supervisor.describe()) if self.supervisor is not None else []
 
+    def _listed_port(self, key: str) -> int | None:
+        """The game port of a server that the Main Server lists."""
+        return next((int(s["port"]) for s in self.reported() if s["key"] == key), None)
+
+    async def _signal(self, message: dict) -> None:
+        ws = self._ws
+        if ws is not None:
+            with contextlib.suppress(ConnectionClosed):
+                await ws.send(json.dumps(message))
+
+    async def set_nat(self, enabled: bool) -> None:
+        """Main Server lists the servers the other way at once. Players who are connected the old way are dropped."""
+        if enabled and not self.nat.check():
+            raise ValueError(f"NAT traversal is not available: {self.nat.error}")
+        save_nat(self.cfg, enabled)
+        if not enabled:
+            await self.nat.stop()
+        await self.advertise_turn()
+
     def _unlisted(self, key: str) -> bool:
         slot = getattr(self.supervisor, "slots", {}).get(key)
         return slot is not None and bool(slot.unapproved_maps())
@@ -399,6 +420,7 @@ class Link:
                         self.cfg.data_source = "shim"
                     self.cfg.tier = str(welcome.get("tier") or "community")
                     self.identity.accept(welcome.get("identity"))
+                    self.nat.supported = welcome.get("nat") is True
                     logger.info(f"connected to {self.cfg.effective_main_url()} as node {welcome.get('node_id')} "
                                 f"'{welcome.get('name')}' ({self.cfg.tier})")
                     attempt = 0
@@ -463,7 +485,7 @@ class Link:
                 await asyncio.wait_for(self._wake_connect.wait(), delay)
 
     async def advertise_turn(self) -> None:
-        """Tell Main Server the relay is up or down without dropping the game servers."""
+        """Tell Main Server the relay or NAT traversal is on or off without dropping the game servers."""
         ws = self._ws
         if ws is None:
             return
@@ -521,7 +543,12 @@ class Link:
             except ConnectionClosed:
                 pass
             return
+        if kind in SIGNALS:
+            await self.nat.handle(m)
+            return
         if kind in ("identity", "welcome"):   # a manager edit, the answer to ours, or the welcome of a repeated hello
+            if kind == "welcome":
+                self.nat.supported = m.get("nat") is True
             self.identity.accept(m if kind == "identity" else m.get("identity"))
             self._identity_reply.set()
             return

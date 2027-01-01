@@ -108,6 +108,7 @@ async def run(cfg: Config, stop_on_stdin: bool = False) -> None:
         await supervisor.stop_all()
         if ping is not None:
             ping.close()
+        await link.nat.stop()
         await turn.stop()
         await panel.stop()
         if shim:
