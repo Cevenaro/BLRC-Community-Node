@@ -212,7 +212,7 @@ class Process:
     def _keep_hidden(self) -> None:
         """SW_HIDE at launch is not enough: the game shows its windows itself, small white bars in a corner of the screen."""
         fast_until = time.monotonic() + HIDE_FAST_SECONDS
-        while not self._ended.wait(0.05 if time.monotonic() < fast_until else 1.0) and self.alive():
+        while not self._ended.wait(0.025 if time.monotonic() < fast_until else 1.0) and self.alive():
             hide_windows(self.pid)
 
     def alive(self) -> bool:

@@ -140,8 +140,10 @@ class BootCancelled(BootError):
 
 
 def _launch_args(args: str) -> str:
-    """Ensure headless BLR.exe gets `-Region=0` unless a Region= flag is already present."""
+    """Ensure headless BLR.exe gets `-nosplash`, and `-Region=0` unless a Region= flag is already present."""
     text = (args or "").strip()
+    if not re.search(r"(?:^|\s)[-/]nosplash(?:\s|$)", text, re.IGNORECASE):
+        text = f"{text} -nosplash".strip()
     if re.search(r"(?:^|\s)[-/]?region=", text, re.IGNORECASE):
         return text
     return f"{text} -Region=0".strip()
