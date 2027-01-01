@@ -516,6 +516,7 @@ class Panel:
                 await ws.close()
         elif getattr(self.link, "note_down", None):
             self.link.note_down(reset=True)
+            await self.link.force_reconnect()     # the next try can be 30 seconds away
         self._onboard.update(state="approved", error="", expires_at=0.0)
 
     async def _onboarding_register(self, req: dict) -> dict:
