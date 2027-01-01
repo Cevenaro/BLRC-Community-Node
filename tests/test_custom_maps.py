@@ -12,6 +12,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -232,6 +233,40 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([(m["type"], m["key"]) for m in sent],
                              [("match_end", "a"), ("server_stopped", "a"), ("server_stopped", "b")])
             self.assertEqual(list(link.outbox.items), ["a"])
+
+            link.local_main = True
+            self.assertEqual([s["key"] for s in link.reported()], ["a", "b", "c"])
+            await link.emit({"type": "match_end", "key": "b", "match_uid": "b", "user_id": 0})
+            self.assertEqual(sent[-1]["key"], "b")
+
+    async def test_only_a_main_server_on_this_pc_can_be_the_local_one(self):
+        for address, local in (("127.0.0.1", True), ("203.0.113.7", False)):
+            with self.subTest(address), tempfile.TemporaryDirectory() as tmp:
+                link = Link(config_mod.Config(data_dir=Path(tmp)))
+                seen = asyncio.Event()
+
+                class Socket:
+                    remote_address = (address, 9010)
+
+                    async def __aenter__(self):
+                        return self
+
+                    async def __aexit__(self, *_):
+                        pass
+
+                    async def __aiter__(self):
+                        seen.set()
+                        await asyncio.Event().wait()
+                        yield
+
+                async def handshake(*_):
+                    return {"type": "welcome", "local": True}
+
+                with patch("blr_node.link._connect", lambda cfg: Socket()), patch("blr_node.link._handshake", handshake):
+                    running = asyncio.create_task(link.run())
+                    await asyncio.wait_for(seen.wait(), 5)
+                    self.assertIs(link.local_main, local)
+                    running.cancel()
 
 
 if __name__ == "__main__":

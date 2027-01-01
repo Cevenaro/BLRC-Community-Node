@@ -233,6 +233,8 @@ Put a map pack in its own folder under `FoxGame/DLC/PCConsole/` of the game file
 - **Approved:** every file in the folder matches, by size and SHA-256, a mod on the Main Server's approved list. Servers with it can show up in the in-game server browser.
 - **This PC only:** anything else, also when one file was changed, added or removed. The server runs and you can join it on your own PC, but the node does not report it to the Main Server, so it is never listed and its matches earn nothing. The Web Panel says which file is the reason.
 
+The server behind **Localhost** in the BLRC Launcher is different: only this PC can reach it, so the in-game browser lists every server of the node there, approved or not.
+
 A Main Server that has no approved list yet makes every custom map "This PC only". The seven v3.02 maps are not custom maps and work as before.
 
 ## Repository Layout
