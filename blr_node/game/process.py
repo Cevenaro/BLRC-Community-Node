@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..catalog import CUSTOM_MAPS, MODES, find_map
+from ..custom_maps import map_folders, pcconsole_of
+from . import map_packs
 from .career import harvest_pri_career, harvest_weapon_kills, weapon_career_suffix
 from .combat import Combatant
 from .balance_cdo import (
@@ -175,6 +177,7 @@ class GameProcess:
         self._invalid_balance_cdos: set[tuple[str, str]] = set()
         self._last_balance_level = ""
         self._mutators: MutatorRuntime | None = None
+        self.map_folders: list[str] = []   # the custom maps of this server, set before boot
 
     @property
     def pid(self) -> int:
@@ -227,7 +230,7 @@ class GameProcess:
         os_cdo_cleared = self._clear_onslaught_tournament_default()
         does_have_players_patched = self._patch_does_game_have_players()
         landing_patched = self._patch_bot_landing()
-        self.engine.refresh_dlc(self.layout.names["RefreshDLC"])
+        self._load_content()
         self._refresh_dlc_unlockables()
         self._refill_map_list()
         self._load_balance_cdo_entries()
@@ -312,10 +315,23 @@ class GameProcess:
         with path.open("a", encoding="utf-8") as out:
             out.writelines(self._bots.text(note, names) + "\n" for note in notes)
 
+    def _load_content(self) -> None:
+        """The content of the game, then only the map folders of this server, in the order that the node reports. Players
+        load the same maps in the same order, so each map has the same number for everybody."""
+        root = pcconsole_of(self.exe)
+        present = map_folders(root)
+        if not present:
+            self.engine.refresh_dlc(self.layout.names["RefreshDLC"])
+            return
+        map_packs.refresh_without(self.engine, self.objects, present)
+        for folder in self.map_folders:
+            map_packs.install(self.engine, folder, map_packs.files_of(root / folder))
+
     def _refill_map_list(self) -> None:
         """v1.40 fills MapProviders once at the start, before it reads the DLC. Packs made with the SDK carry a script that
         fills it again; for a pack without one, do the same here, or the game cannot rotate to its maps."""
-        if not CUSTOM_MAPS or self.proc is None or self.objects is None or self.engine is None:
+        wanted = [m.package for m in CUSTOM_MAPS if m.folder in self.map_folders]
+        if not wanted or self.proc is None or self.objects is None or self.engine is None:
             return
         log = logging.getLogger("blr_node")
         try:
@@ -332,7 +348,7 @@ class GameProcess:
                 log.warning("the map list of the game was not found; custom maps may not load")
                 return
             known = {self.proc.fstring(o + name_off).lower() for o in self.proc.tarray(store + maps_off, 256) if o}
-            missing = [m.package for m in CUSTOM_MAPS if m.package.lower() not in known]
+            missing = [package for package in wanted if package.lower() not in known]
             if not missing:
                 return
             function = "GetAllResourceDataProviders"

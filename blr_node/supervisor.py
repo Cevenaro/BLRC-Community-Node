@@ -102,6 +102,7 @@ class Slot:
     carried: tuple | None = None
     held_mutators: dict | None = None   # of the match being played, when the spec no longer has them
     match_mode: str = ""                # of the match being played, or the last one
+    map_folders: list[str] | None = None   # custom map folders the game process has loaded, in its order
 
     def coming(self, n: int = 1) -> tuple[str, str, dict]:
         """Map, mode and mutators of the n-th match from now, without the one being played."""
@@ -124,8 +125,12 @@ class Slot:
         """Every map this server plays, with the one still loaded after an edit took it out of the rotation."""
         return [*(self.spec.maps or [self.spec.map]), self.spec.map, self.pending_map, self.snapshot.level]
 
+    def _folders(self) -> list[str]:
+        """A folder stays loaded until a restart, also when an edit took its maps out of the rotation."""
+        return custom_maps.folders_of(self._map_names()) if self.map_folders is None else self.map_folders
+
     def unapproved_maps(self) -> list[str]:
-        return custom_maps.unapproved(self._map_names())
+        return list(dict.fromkeys([*custom_maps.unapproved(self._map_names()), *custom_maps.unapproved_in(self._folders())]))
 
     def describe(self, stale_after: float = 10.0) -> dict:
         s = self.snapshot
@@ -151,7 +156,7 @@ class Slot:
                 "min_level": self.spec.min_level, "max_level": self.spec.max_level,
                 "maps": list(self.spec.maps or [self.spec.map]),
                 "modes": list(self.spec.modes or [self.spec.mode]),
-                "mods": custom_maps.mods_of(self._map_names()), "unapproved_maps": self.unapproved_maps(),
+                "mods": custom_maps.mods_of(self._folders()), "unapproved_maps": self.unapproved_maps(),
                 "repeat_maps": self.spec.repeat_maps, "repeat_modes": self.spec.repeat_modes,
                 "players": len(online), "bots": s.bots, "max_players": self.spec.max_players,
                 "configured_bots": self.spec.bots, "bot_difficulty": self.spec.bot_difficulty,
@@ -283,6 +288,11 @@ class Supervisor:
         if new_spec.port not in (0, slot.port):
             return False
         if launch_options_key(old) != launch_options_key(new_spec):
+            return False
+        # The game reads map folders only at its start. Without the unapproved ones it can be listed again.
+        needed = custom_maps.folders_of([*new_spec.maps, new_spec.map])
+        unused = [f for f in slot.map_folders or () if f not in needed]
+        if not set(needed) <= set(slot.map_folders or ()) or custom_maps.unapproved_in(unused):
             return False
         # Before the first streamed match, the initial GameInfo class came from launch_url. Changing the initial
         # mode while still in the very first intermission requires spawning that GameInfo (restart).
@@ -697,6 +707,7 @@ class Supervisor:
                 logger.warning(f"{spec.name}: older game runtime, using stock bots")
                 game = self.game_factory(*args)
             slot.requested_bot_difficulty = spec.bot_difficulty
+            slot.map_folders = game.map_folders = custom_maps.folders_of([*spec.maps, spec.map])
             slot.game = game
             playlist = f" playlist {spec.playlist}" if spec.playlist else ""
             logger.info(f"{spec.name}: booting FoxEntry ({spec.mode}), first map {spec.map}{playlist} "
