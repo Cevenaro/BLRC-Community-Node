@@ -86,7 +86,7 @@ class PanelAuth(unittest.IsolatedAsyncioTestCase):
             root = Path(tmp)
             cfg = Config(path=root / "config.toml", data_dir=root / "data")
             cfg.panel_host, cfg.panel_port, cfg.name = "127.0.0.1", 0, "test-node"
-            panel = Panel(cfg, supervisor=None, link=object())
+            panel = Panel(cfg, supervisor=None, link=Link(cfg))
             self.assertTrue(await panel.start())
             port = panel._server.sockets[0].getsockname()[1]
             base = f"http://127.0.0.1:{port}"
