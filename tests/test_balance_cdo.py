@@ -515,7 +515,7 @@ class GameProcessBalanceCdoTests(unittest.TestCase):
 
     def test_snapshot_applies_incrementally_then_stops_scanning(self):
         with tempfile.TemporaryDirectory() as td:
-            live = Path(td) / "Live"
+            live = Path(td).resolve() / "Live"
             exe = live / "Binaries" / "Win32" / "BLR.exe"
             exe.parent.mkdir(parents=True)
             cdo_path = live / BALANCE_CDO_REL_PATH
