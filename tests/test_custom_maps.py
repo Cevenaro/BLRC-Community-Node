@@ -275,5 +275,38 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list(link.outbox.items), ["a"])
 
 
+class LoadedFoldersTests(CustomMapCase, unittest.IsolatedAsyncioTestCase):
+    """Which map folders a game server loads. The player's game has to give every map the same number."""
+
+    async def test_an_unapproved_map_loads_every_folder_until_it_is_approved(self):
+        from test_boot_cancel import FakeGame
+        folders = [self.pack(name, info(name), name) for name in ("Alpha", "MyArena")]
+        library = MapLibrary(self.cfg)
+        library.rescan()
+
+        async def emit(_):
+            pass
+        sup = Supervisor(self.cfg, emit)
+        sup.game_factory, FakeGame.hold_boot = FakeGame, False
+        slot = await sup.start(config_mod.ServerSpec(name="s", map="MyArena", mode="TDM", maps=["MyArena"]))
+        self.assertEqual((slot.map_folders, slot.game.loads_all_maps), (["Alpha", "MyArena"], True))
+
+        library.mods = custom_maps.parse_list(json.dumps({"mods": [
+            self.entry(folder, folder.name) | {"number": i} for i, folder in enumerate(folders, 1)]}).encode(), (self.public,))
+        library.rescan()
+        self.assertEqual(slot.unapproved_maps(), ["Alpha", "MyArena"])      # its map numbers are still the old ones
+        empty, slot.snapshot = slot.snapshot, SimpleNamespace(humans=[1], level="")
+        sup._supervise(slot)
+        self.assertEqual(sup._background, set())    # somebody plays on it
+        slot.poll_task.cancel()
+        slot.snapshot, slot.poll_task = empty, None
+        sup._supervise(slot)
+        await asyncio.wait_for(asyncio.gather(*sup._background), 10)
+        again = sup.slots[slot.key]
+        self.assertIsNot(again, slot)
+        self.assertEqual((again.map_folders, again.game.loads_all_maps, again.unapproved_maps()), (["MyArena"], False, []))
+        await sup.stop_all()
+
+
 if __name__ == "__main__":
     unittest.main()

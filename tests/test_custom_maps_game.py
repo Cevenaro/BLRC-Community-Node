@@ -92,6 +92,13 @@ class LoadContentTests(unittest.TestCase):
         self.game._load_content()
         self.assertEqual(self.calls, [("all", 5)])
 
+    def test_a_server_with_an_unapproved_map_loads_all_as_the_player_does(self):
+        for name in ("Alpha", "Zulu"):
+            self.pack(name)
+        self.game.map_folders, self.game.loads_all_maps = ["Alpha", "Zulu"], True
+        self.game._load_content()
+        self.assertEqual(self.calls, [("all", 5)])
+
     def test_only_the_maps_of_the_server_in_its_order(self):
         for name in ("Alpha", "Extra", "Zulu"):
             self.pack(name)

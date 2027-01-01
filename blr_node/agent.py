@@ -87,6 +87,7 @@ async def run(cfg: Config, stop_on_stdin: bool = False) -> None:
     link.turn = turn
     panel = Panel(cfg, supervisor, link)
     await panel.start()
+    await link.maps.prepare()
     work = asyncio.ensure_future(asyncio.gather(link.run(), supervisor.run(), link.maps.run()))
     restart = asyncio.ensure_future(link.restart.wait())
     stopped = asyncio.ensure_future(stop.wait())

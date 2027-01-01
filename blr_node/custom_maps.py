@@ -306,6 +306,13 @@ class MapLibrary:
             logger.warning(problem)
         self._said = notes | set(problems)
 
+    async def prepare(self) -> None:
+        """Before the first game server starts: what is approved decides which maps it loads."""
+        if (self.cfg.data_dir / LIST_FILE).exists() or not catalog.CUSTOM_MAPS:
+            await asyncio.to_thread(self.rescan)
+        else:
+            await self.refresh()
+
     async def refresh(self) -> None:
         """Gets the approved list, then reads the folder. Without an answer the last list stays in use."""
         async with self._lock:
@@ -355,6 +362,10 @@ def folders_of(names) -> list[str]:
 
 def _maps_in(folders) -> list[CustomMap]:
     return [m for folder in folders for m in catalog.CUSTOM_MAPS if m.folder == folder]
+
+
+def names_in(folders) -> list[str]:
+    return [m.name for m in _maps_in(folders)]
 
 
 def unapproved_in(folders) -> list[str]:

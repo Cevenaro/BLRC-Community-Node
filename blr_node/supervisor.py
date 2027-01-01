@@ -103,6 +103,7 @@ class Slot:
     held_mutators: dict | None = None   # of the match being played, when the spec no longer has them
     match_mode: str = ""                # of the match being played, or the last one
     map_folders: list[str] | None = None   # custom map folders the game process has loaded, in its order
+    loads_all_maps: bool = False        # the game loaded its content by itself, see Supervisor._boot
 
     def coming(self, n: int = 1) -> tuple[str, str, dict]:
         """Map, mode and mutators of the n-th match from now, without the one being played."""
@@ -130,7 +131,9 @@ class Slot:
         return custom_maps.folders_of(self._map_names()) if self.map_folders is None else self.map_folders
 
     def unapproved_maps(self) -> list[str]:
-        return list(dict.fromkeys([*custom_maps.unapproved(self._map_names()), *custom_maps.unapproved_in(self._folders())]))
+        names = list(dict.fromkeys([*custom_maps.unapproved(self._map_names()), *custom_maps.unapproved_in(self._folders())]))
+        # Approved while it runs: its map numbers are still not those of the players, until a restart.
+        return names or (custom_maps.names_in(self._folders()) if self.loads_all_maps else [])
 
     def describe(self, stale_after: float = 10.0) -> dict:
         s = self.snapshot
@@ -571,6 +574,13 @@ class Supervisor:
         and let the normal crash path restart it."""
         if slot.state != "running" or slot.stopping:
             return
+        if slot.loads_all_maps and not slot.snapshot.humans and not custom_maps.unapproved(slot._map_names()):
+            logger.info(f"{slot.spec.name}: its maps are approved now, restarting to list it")
+            slot.loads_all_maps = False     # once
+            task = asyncio.create_task(self.restart(slot.key))
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
+            return
         task = slot.poll_task
         if task is not None and not task.done():
             stuck = time.monotonic() - slot.poll_started
@@ -707,7 +717,12 @@ class Supervisor:
                 logger.warning(f"{spec.name}: older game runtime, using stock bots")
                 game = self.game_factory(*args)
             slot.requested_bot_difficulty = spec.bot_difficulty
-            slot.map_folders = game.map_folders = custom_maps.folders_of([*spec.maps, spec.map])
+            # Players get exactly the approved maps of a server. A map that is not approved is played with the copy in the
+            # player's own game, which loads every folder. So the server does that too, or the map numbers differ.
+            names = [*spec.maps, spec.map]
+            slot.loads_all_maps = game.loads_all_maps = bool(custom_maps.unapproved(names))
+            slot.map_folders = game.map_folders = (custom_maps.map_folders(custom_maps.pcconsole_of(self.cfg.blr_exe))
+                                                   if slot.loads_all_maps else custom_maps.folders_of(names))
             slot.game = game
             playlist = f" playlist {spec.playlist}" if spec.playlist else ""
             logger.info(f"{spec.name}: booting FoxEntry ({spec.mode}), first map {spec.map}{playlist} "

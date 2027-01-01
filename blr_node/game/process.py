@@ -180,6 +180,7 @@ class GameProcess:
         self._last_balance_level = ""
         self._mutators: MutatorRuntime | None = None
         self.map_folders: list[str] = []   # the custom maps of this server, set before boot
+        self.loads_all_maps = False        # the game loads all of them by itself, as the game of a player does
 
     @property
     def pid(self) -> int:
@@ -322,7 +323,7 @@ class GameProcess:
         load the same maps in the same order, so each map has the same number for everybody."""
         root = pcconsole_of(self.exe)
         present = map_folders(root)
-        if not present:
+        if not present or self.loads_all_maps:
             self.engine.refresh_dlc(self.layout.names["RefreshDLC"])
             return
         map_packs.refresh_without(self.engine, self.objects, present)
