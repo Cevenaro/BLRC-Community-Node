@@ -338,7 +338,8 @@ def grant(home: Path) -> None:
 def share_maps(home: Path, user_sid: str) -> None:
     """Lets the person who installed the node put map packs into it without an administrator prompt."""
     folder = home / "client" / "FoxGame" / "DLC" / "PCConsole"
-    if folder.is_dir() and user_sid:
+    folder.mkdir(parents=True, exist_ok=True)
+    if user_sid:
         _tool("icacls.exe", str(folder), "/grant", f"*{user_sid}:(OI)(CI)(M)")
 
 

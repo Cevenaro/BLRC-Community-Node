@@ -67,7 +67,9 @@ class Panel:
             return False
         bound = self._server.sockets[0].getsockname()[1]
         logger.info(f"panel listening on http://{host}:{bound}")
-        if code:
+        if code and self.store.setup_code_chosen():
+            logger.info("panel waits for its owner; the installer has the setup code")
+        elif code:
             logger.info(f"panel setup code: {code}  (open the page and enter it once; it is not a game password)")
         elif not DIST.is_dir():
             logger.warning(f"panel has no UI build at {DIST}; /api works, the page does not")

@@ -135,7 +135,9 @@ class InstallTests(unittest.TestCase):
 
     def test_setup_code_from_the_installer(self):
         store = PanelStore(self.home / "panel.json")
+        self.assertFalse(store.setup_code_chosen())
         store.set_setup_code("ABCdef123456")
+        self.assertTrue(store.setup_code_chosen())      # so the log does not show it
         self.assertEqual(store.ensure_setup_code(), "abcdef123456")
         store.create_owner("abcdef123456", "owner", "a long password")
         store.set_setup_code("zzzzzz999999")

@@ -92,7 +92,11 @@ class PanelStore:
         if not re.fullmatch(r"[a-z0-9]{6,64}", code):
             raise ValueError("a setup code has 6 to 64 letters and digits")
         if not self.setup_complete():
-            self._write({**self._read(), "setup_code": code})
+            self._write({**self._read(), "setup_code": code, "chosen": True})
+
+    def setup_code_chosen(self) -> bool:
+        """The installer has the code, so nobody needs to read it in the log, which other accounts can open."""
+        return bool(self._read().get("chosen"))
 
     def code_ok(self, code: str) -> bool:
         expected = self._read().get("setup_code") or ""
