@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
 
 from blr_node import catalog, config as config_mod, custom_maps  # noqa: E402
-from blr_node.custom_maps import MapLibrary, listed, list_url, mods_of, parse_map_info, scan, unapproved  # noqa: E402
+from blr_node.custom_maps import (MapLibrary, folders_of, listed, list_url, map_folders, mods_of, parse_map_info, scan,  # noqa: E402
+                                  unapproved, unapproved_in)
+from blr_node.supervisor import Slot, Supervisor  # noqa: E402
 from blr_node.link import Link  # noqa: E402
 
 # The layout of the v3.02 pack's file, which the game loads.
@@ -110,6 +113,14 @@ class ScanTests(CustomMapCase):
         self.pack("Metro", info("Sneaky"), "Sneaky")       # a folder of the game itself
         self.assertEqual(scan(self.dlc), ([], []))
 
+    def test_every_folder_with_a_map_is_kept_away_from_the_other_servers(self):
+        self.pack("Maps302", OUTPOST, "Outpost")
+        self.pack("Zulu", info("Zulu"), "Zulu")
+        self.pack("NoFile", info("Ghost"))
+        (self.dlc / "Balance").mkdir()
+        self.assertEqual(map_folders(self.dlc), ["NoFile", "Zulu"])
+        self.assertEqual(map_folders(self.dlc / "missing"), [])
+
     def test_unusable_packs_say_why(self):
         self.pack("NoFile", info("Ghost"))
         self.pack("NoModes", info("Empty", modes=()), "Empty")
@@ -142,7 +153,37 @@ class ApprovalTests(CustomMapCase):
         self.library(entry)
         self.assertEqual(self.state(), (True, ""))
         self.assertEqual(unapproved(["Metro", "MyArena"]), [])
-        self.assertEqual(mods_of(["Metro", "MyArena", "MyArena"]), [{"id": "my-mod", "version": "1.0"}])
+        self.assertEqual(folders_of(["Metro", "MyArena", "MyArena"]), ["MyArena"])
+        self.assertEqual(mods_of(["MyArena"]), [{"id": "my-mod", "version": "1.0"}])
+
+    def test_a_server_reports_what_it_loaded_in_that_order(self):
+        for name in ("Alpha", "Zulu"):
+            self.pack(name, info(name), name)
+        approved = []
+        for number, name in enumerate(("Alpha", "MyArena", "Zulu"), 1):
+            entry = self.entry(self.dlc / name, name)
+            text = entry["signed_mod"].replace("my-mod", name.lower())
+            entry["signature"]["signature"] = base64.b64encode(self.key.sign(text.encode())).decode()
+            approved.append(entry | {"number": number, "signed_mod": text})
+        self.library(*approved)
+        spec = config_mod.ServerSpec(name="s", map="Zulu", mode="TDM", maps=["Zulu", "Alpha"])
+        slot = Slot(key="7777", spec=spec, port=7777, state="running", map_folders=folders_of(spec.maps))
+        ids = lambda: [m["id"] for m in slot.describe()["mods"]]
+        self.assertEqual(slot.map_folders, ["Zulu", "Alpha"])
+        self.assertEqual(ids(), ["zulu", "alpha"])
+        fewer = replace(spec, maps=["Alpha"], map="Alpha")
+        self.assertTrue(Supervisor._can_hot_steer(slot, fewer))
+        slot.spec = fewer
+        self.assertEqual(ids(), ["zulu", "alpha"])      # both stay loaded until the next start
+        self.assertFalse(Supervisor._can_hot_steer(slot, replace(spec, maps=["Alpha", "MyArena"], map="Alpha")))
+
+    def test_an_unapproved_map_that_is_still_loaded_keeps_the_server_out(self):
+        self.library()
+        spec = config_mod.ServerSpec(name="s", map="Metro", mode="TDM", maps=["Metro"])
+        slot = Slot(key="7777", spec=spec, port=7777, state="running", map_folders=["MyArena"])
+        self.assertEqual(unapproved_in(["MyArena"]), ["MyArena"])
+        self.assertEqual(slot.unapproved_maps(), ["MyArena"])
+        self.assertFalse(Supervisor._can_hot_steer(slot, spec))
 
     def test_no_list_means_this_pc_only(self):
         library = MapLibrary(self.cfg)
@@ -232,6 +273,39 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([(m["type"], m["key"]) for m in sent],
                              [("match_end", "a"), ("server_stopped", "a"), ("server_stopped", "b")])
             self.assertEqual(list(link.outbox.items), ["a"])
+
+
+class LoadedFoldersTests(CustomMapCase, unittest.IsolatedAsyncioTestCase):
+    """Which map folders a game server loads. The player's game has to give every map the same number."""
+
+    async def test_an_unapproved_map_loads_every_folder_until_it_is_approved(self):
+        from test_boot_cancel import FakeGame
+        folders = [self.pack(name, info(name), name) for name in ("Alpha", "MyArena")]
+        library = MapLibrary(self.cfg)
+        library.rescan()
+
+        async def emit(_):
+            pass
+        sup = Supervisor(self.cfg, emit)
+        sup.game_factory, FakeGame.hold_boot = FakeGame, False
+        slot = await sup.start(config_mod.ServerSpec(name="s", map="MyArena", mode="TDM", maps=["MyArena"]))
+        self.assertEqual((slot.map_folders, slot.game.loads_all_maps), (["Alpha", "MyArena"], True))
+
+        library.mods = custom_maps.parse_list(json.dumps({"mods": [
+            self.entry(folder, folder.name) | {"number": i} for i, folder in enumerate(folders, 1)]}).encode(), (self.public,))
+        library.rescan()
+        self.assertEqual(slot.unapproved_maps(), ["Alpha", "MyArena"])      # its map numbers are still the old ones
+        empty, slot.snapshot = slot.snapshot, SimpleNamespace(humans=[1], level="")
+        sup._supervise(slot)
+        self.assertEqual(sup._background, set())    # somebody plays on it
+        slot.poll_task.cancel()
+        slot.snapshot, slot.poll_task = empty, None
+        sup._supervise(slot)
+        await asyncio.wait_for(asyncio.gather(*sup._background), 10)
+        again = sup.slots[slot.key]
+        self.assertIsNot(again, slot)
+        self.assertEqual((again.map_folders, again.game.loads_all_maps, again.unapproved_maps()), (["MyArena"], False, []))
+        await sup.stop_all()
 
 
 if __name__ == "__main__":

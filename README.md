@@ -233,6 +233,10 @@ Put a map pack in its own folder under `FoxGame/DLC/PCConsole/` of the game file
 - **Approved:** every file in the folder matches, by size and SHA-256, a mod on the Main Server's approved list. Servers with it can show up in the in-game server browser.
 - **This PC only:** anything else, also when one file was changed, added or removed. The server runs and you can join it on your own PC, but the node does not report it to the Main Server, so it is never listed and its matches earn nothing. The Web Panel says which file is the reason.
 
+A game server loads only the map packs in its own rotation, in the order of the rotation. Players load the same packs in the same order, so every map has the same number on both sides. Adding a map from another pack therefore restarts the server.
+
+A server with a "This PC only" map loads every map pack in the folder, because your own game does that too. To join it, your game needs the same map packs as the node. When its maps are approved later, it restarts once nobody plays on it, and is then listed.
+
 A Main Server that has no approved list yet makes every custom map "This PC only". The seven v3.02 maps are not custom maps and work as before.
 
 ## Repository Layout
