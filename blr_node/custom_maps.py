@@ -24,6 +24,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from . import catalog, log
+from .clientpack import AUDIO, TEXTURES
 from .dlc import DLC_MARKER, RESERVED_INVALID_DIRS, STOCK_DLC_LOWER, live_root_from_exe
 from .fsutil import atomic_write
 
@@ -34,6 +35,7 @@ LIST_FILE = "approved-maps.json"
 MAX_LIST_BYTES = 16 * 2 ** 20
 MAX_INI_BYTES = 2 ** 20
 INI_SUFFIX = "foxmapinfo.ini"
+NOT_FOR_SERVERS = tuple(pattern.lstrip("*") for pattern in (TEXTURES, *AUDIO))
 MAP_CLASS = "foxdataprovider_mapinfo"
 # A package name ends up in a travel URL and in console commands.
 _PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]{1,62}")
@@ -242,8 +244,8 @@ class MapLibrary:
             if path.stat().st_size != want[0] or self._sha256(path) != want[1]:
                 return None, f"{rel} differs from {label}"
             seen.add(rel.lower())
-        # A dedicated server never reads textures, so a pack for servers leaves them out.
-        missing = sorted(f for f in mod["files"] if f not in seen and not f.endswith(".tfc"))
+        # A dedicated server never reads textures and sounds, so build-client leaves them out.
+        missing = sorted(f for f in mod["files"] if f not in seen and not f.endswith(NOT_FOR_SERVERS))
         return (None, f"{missing[0]} of {label} is missing") if missing else (mod, "")
 
     def rescan(self) -> None:

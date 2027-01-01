@@ -71,7 +71,10 @@ Check "the person may add map packs" ($maps.Count -ge 1)
 Check "listens on this PC only" ((Get-NetTCPConnection -State Listen -LocalPort $port).LocalAddress -eq "127.0.0.1")
 $rules = Get-NetFirewallRule -DisplayName "BLRC Community Node*"
 Check "two firewall rules" ($rules.Count -eq 2)
-Check "the person may start and stop it" ((sc.exe sdshow $name) -join "" -match [regex]::Escape($sid))
+# sdshow writes some accounts as two letters, so compare the accounts themselves. 0x10 is start, 0x20 is stop.
+$rights = [Security.AccessControl.RawSecurityDescriptor]::new(((sc.exe sdshow $name) -join "").Trim())
+$mine = $rights.DiscretionaryAcl | Where-Object { $_.SecurityIdentifier.Value -eq $sid -and ($_.AccessMask -band 0x30) -eq 0x30 }
+Check "the person may start and stop it" ($null -ne $mine)
 
 # Crash, stop, start.
 Stop-Process -Id $child.ProcessId -Force
