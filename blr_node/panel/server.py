@@ -507,10 +507,14 @@ class Panel:
         if data.get("existing_only"):
             # A sparse preset save is not a request to recreate, remove, or reorder slots.
             names = [s.name for s in self.supervisor.cfg.servers]
-            live = {s.spec.name for s in self.supervisor.slots.values() if s.spec.persistent and not s.stopping}
+            slots = self.supervisor.slots.values()
+            live = {s.spec.name for s in slots if s.spec.persistent and not s.stopping}
+            # Servers over max_servers never got a slot, and a full node does not start them now either.
+            waiting = (set(names) - {s.spec.name for s in slots}
+                       if len(slots) >= self.cfg.max_servers else set())
             if (not all(isinstance(row, dict) for row in servers)
                     or [row.get("name") for row in servers] != names
-                    or set(names) != live
+                    or set(names) - waiting != live
                     or not any("bot_difficulty" in row for row in servers)):
                 raise HttpError(409, "The server list changed. Reopen the editor and try again.")
         try:

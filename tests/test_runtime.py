@@ -772,5 +772,77 @@ class PlayerFilterTests(RuntimeBase):
         self.assertEqual(self.sup.slots[slot.key].spec.max_players, 24)
 
 
+class OverLimitTests(RuntimeBase):
+    """More servers are set up than max_servers allows, as after the limit was lowered."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.cfg.max_servers = 2
+        self.cfg.port_range = (7777, 7790)
+        self.cfg.servers = [replace(self.spec(name, True), maps=["OffShore"], modes=["TDM"])
+                            for name in ("Waiting", "A", "B", "C")]
+        self.a = await self.sup.start(self.cfg.servers[1])
+        self.b = await self.sup.start(self.cfg.servers[2])
+        self.panel = Panel(self.cfg, self.sup, None, None)
+
+    async def save(self, servers, **options):
+        return await self.panel._set_rotation({"body": json.dumps({"servers": servers, **options}).encode()})
+
+    def rows(self):
+        return self.panel._rotation()["servers"]
+
+    def running(self):
+        return sorted(s.spec.name for s in self.sup.slots.values())
+
+    async def test_edit_applies_live_and_the_rest_keeps_waiting(self):
+        rows = self.rows()
+        rows[1]["min_players"] = 1
+        res = await self.save(rows)
+        self.assertEqual((res["updated"], res["started"], res["waiting"]), (["A"], [], ["Waiting", "C"]))
+        self.assertEqual(self.a.spec.min_players, 1)
+        self.assertEqual(self.running(), ["A", "B"])
+        self.assertEqual([s.name for s in config_mod.load(self.cfg.path).servers], ["Waiting", "A", "B", "C"])
+
+    async def test_edit_that_restarts_keeps_its_place(self):
+        rows = self.rows()
+        rows[1]["max_players"] = 24
+        res = await self.save(rows)
+        self.assertEqual((res["restarted"], res["waiting"]), (["A"], ["Waiting", "C"]))
+        self.assertEqual(self.running(), ["A", "B"])
+
+    async def test_bot_difficulty_alone_can_be_saved(self):
+        names = [{"name": r["name"]} for r in self.rows()]
+        names[1]["bot_difficulty"] = "easy"
+        await self.save(names, existing_only=True)
+        self.assertEqual(self.a.spec.bot_difficulty, "easy")
+        self.assertEqual(self.running(), ["A", "B"])
+        await self.sup.stop(self.b.key)
+        with self.assertRaises(HttpError) as error:   # B would come back, or a waiting one would start
+            await self.save(names, existing_only=True)
+        self.assertEqual(error.exception.status, 409)
+
+    async def test_list_can_shrink_but_not_grow(self):
+        rows = self.rows()
+        with self.assertRaises(HttpError) as error:
+            await self.save(rows + [{**rows[1], "name": "New", "port": 0}])
+        self.assertEqual(error.exception.status, 400)
+        self.assertIn("at most 2 servers", str(error.exception))
+        self.assertEqual(len(self.cfg.servers), 4)
+        res = await self.save([r for r in rows if r["name"] != "C"])
+        self.assertEqual(res["waiting"], ["Waiting"])
+        res = await self.save([r for r in self.rows() if r["name"] != "B"])
+        self.assertEqual((res["started"], res["waiting"]), (["Waiting"], []))
+        self.assertEqual(self.running(), ["A", "Waiting"])
+
+    async def test_restart_works_while_more_run_than_allowed(self):
+        self.cfg.max_servers = 1
+        slot = await self.sup.restart(self.a.key)
+        self.assertEqual((slot.state, self.running()), ("running", ["A", "B"]))
+        rows = self.rows()
+        rows[2]["max_players"] = 24
+        self.assertEqual((await self.save(rows))["restarted"], ["B"])
+        self.assertEqual(self.running(), ["A", "B"])
+
+
 if __name__ == "__main__":
     unittest.main()

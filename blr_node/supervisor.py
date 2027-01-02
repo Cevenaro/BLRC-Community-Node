@@ -384,8 +384,10 @@ class Supervisor:
         names = [s.name for s in specs]
         if len(set(names)) != len(names):
             raise ValueError("server names must be unique")
-        if len(specs) > self.cfg.max_servers:
-            raise ValueError(f"{len(specs)} servers exceed max_servers ({self.cfg.max_servers})")
+        # A list that is already over the limit (the limit was lowered) can still be edited or shortened, not extended.
+        if len(specs) > max(self.cfg.max_servers, len(self.cfg.servers)):
+            raise ValueError(f"this node runs at most {self.cfg.max_servers} servers and has {len(self.cfg.servers)} "
+                             "set up; raise Max servers in Settings or delete a server first")
         for spec in specs:
             self._validate_spec(spec)
         self.cfg.servers = specs
@@ -408,13 +410,21 @@ class Supervisor:
                 spec.port = spec.port or slot.port
                 await self.stop(slot.key, "server launch options changed")
                 restarted.append(spec.name)
-        for spec in specs:
-            if not any(s.spec.name == spec.name for s in self.slots.values()):
+        missing = [spec for spec in specs if not any(s.spec.name == spec.name for s in self.slots.values())]
+        waiting = []
+        # Restarted servers go first, so that one over the limit cannot take their place.
+        for spec in sorted(missing, key=lambda s: s.name not in restarted):
+            if spec.name in restarted:
+                await self.start(spec, wait=False, replacing=True)
+            elif len(self.slots) >= self.cfg.max_servers:
+                waiting.append(spec.name)
+            else:
                 await self.start(spec, wait=False)
-                if spec.name not in restarted:
-                    started.append(spec.name)
+                started.append(spec.name)
+        if waiting:
+            logger.warning(f"not started, the node is full ({self.cfg.max_servers} servers): {', '.join(waiting)}")
         return {"servers": [asdict(s) for s in self.cfg.servers], "started": started,
-                "restarted": restarted, "updated": updated}
+                "restarted": restarted, "updated": updated, "waiting": waiting}
 
     async def configure_server(self, key: str, raw: dict, *, allow_rename: bool = True) -> dict:
         """Updates one existing server slot in place (or restarts that same slot if launch options changed). Never
@@ -492,7 +502,7 @@ class Supervisor:
         spec = slot.spec
         spec.port = slot.port
         await self.stop(key, "restarted by order")
-        return await self.start(spec)
+        return await self.start(spec, replacing=True)
 
     def tail_log(self, lines: int = 200) -> list[str]:
         path = self.cfg.log_dir / "node.log"
@@ -663,9 +673,10 @@ class Supervisor:
         self._background.add(task)   # keep a reference: a task nobody holds can be garbage-collected mid-run
         task.add_done_callback(self._background.discard)
 
-    async def start(self, spec: ServerSpec, wait: bool = True) -> Slot:
-        """Boots a server; with wait, returns once it listens (raises if it fails to boot)."""
-        if len(self.slots) >= self.cfg.max_servers:
+    async def start(self, spec: ServerSpec, wait: bool = True, replacing: bool = False) -> Slot:
+        """Boots a server; with wait, returns once it listens (raises if it fails to boot). `replacing`: it takes the
+        place of one that was just stopped, so a lowered max_servers does not refuse it."""
+        if not replacing and len(self.slots) >= self.cfg.max_servers:
             raise ValueError(f"node is full ({self.cfg.max_servers} servers)")
         launch_url(spec)  # validates map and mode
         port = self._free_port(spec.port)
