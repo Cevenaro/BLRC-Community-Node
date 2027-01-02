@@ -1,4 +1,5 @@
 """Bots make room for players: the change of FoxGame.CheckBotCount, run on a small model of the game."""
+import random
 import struct
 import unittest
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from blr_node.game.uobject import CLASS, NAME
 
 # The game's own code around the change, with the names of one run of BLR.exe 1.40.
 COUNT, SPAWN, KILL, LOBBY = 0xC19F, 0xDE8F, 0xC86B, 0xC73D
-TEAMS, TEAM_SIZE = 0x1487D500, 0x1489C010
+TEAMS, TEAM_SIZE, TEAM_HUMANS = 0x1487D500, 0x1489C010, 0x1489BFA0
 STOCK_CHECK = bytes.fromhex(
     "1b9fc10000000000000050b089140000000000e0af8914000000001607ad0082960050b089140000000001402f6212000000001618200096"
     "920050b089140000000000e0af891400000000160120dfa5140000000016160f00c0b0891400000000fb9301402f6212000000000050b089"
@@ -26,19 +27,27 @@ STOCK_SPECTATOR = bytes.fromhex(
     "000000f0c0891400000000160120dfa5140000000016161b6bc8000000000000191919000058871400000000090000182c12000000000001"
     "00182c12000000000900804c2f12000000000001804c2f1200000000090080813012000000000001808130120000000016a501704d460e00"
     "00000016a60120d8a51400000000161b6e8e00000000000016040b53")
-SIZES = {"CheckBotCount": 527, "Login": 578, "SwitchPlayerFromSpectateMode": 417}
+STOCK_TEAM_CHANGE = bytes.fromhex(
+    "0f00004ecf36000000001bd7c000000000000025160f00804ecf36000000001bd7c00000000000002616070a0182971910250100d5871400"
+    "000000090010c0891400000000000110c08914000000001910260100d5871400000000090010c0891400000000000110c089140000000016"
+    "180d007700004ecf36000000002a1616142d00004fcf36000000001b6cd200000000000000004ecf3600000000262716070701822d00004f"
+    "cf3600000000182200771900004ecf3600000000090000112a1200000000000100112a12000000002a1616191900004ecf36000000000900"
+    "00112a1200000000000100112a12000000000a000000000000000000001b39800000000000001606010307ea0182971910260100d5871400"
+    "000000090010c0891400000000000110c08914000000001910250100d5871400000000090010c0891400000000000110c089140000000016")
+SIZES = {"CheckBotCount": 527, "Login": 578, "SwitchPlayerFromSpectateMode": 417, "CheckPendingTeamSwitches": 808}
 WORLD_INFO, GAME_OFFSET, GAME = 0x8000, 4, 0x9000
 
 
 class Memory:
     """A game with the classes, functions and variables that the patch looks for."""
 
-    def __init__(self):
+    def __init__(self, mode="FoxGameMP_TDM"):
         self.bytes, self.names, self.kinds, self.next_free = {}, {}, {}, 0x10000
-        info, fox, tdm = (self.object(name, "Class") for name in ("GameInfo", "FoxGame", "FoxGameMP_TDM"))
-        self.word(tdm + bot_fill.SUPER, fox)
-        self.word(fox + bot_fill.SUPER, info)
-        self.word(GAME + CLASS, tdm)
+        info, fox, dm, tdm = (self.object(name, "Class") for name in ("GameInfo", "FoxGame", "FoxGameMP_DM", "FoxGameMP_TDM"))
+        for cls, extends in (tdm, dm), (dm, fox), (fox, info):
+            self.word(cls + bot_fill.SUPER, extends)
+        self.word(GAME + CLASS, tdm if mode == "FoxGameMP_TDM" else dm)
+        self.team_game = tdm
         self.word(WORLD_INFO + GAME_OFFSET, GAME)
         self.checks = []
         self.code = {}
@@ -49,10 +58,11 @@ class Memory:
         for name, tail, variables in (
                 ("CheckBotCount", STOCK_CHECK, {"BotCount": 0x1489B050, "PlayerCount": 0x1489AFE0, "NeededBotCount": 0x1489B0C0}),
                 ("Login", STOCK_LOGIN, {"PlayerCount": 0x12621960, "BotCount": 0x126219D0}),
-                ("SwitchPlayerFromSpectateMode", STOCK_SPECTATOR, {"BotCount": 0x1489C080, "PlayerCount": 0x1489C0F0})):
+                ("SwitchPlayerFromSpectateMode", STOCK_SPECTATOR, {"BotCount": 0x1489C080, "PlayerCount": 0x1489C0F0}),
+                ("CheckPendingTeamSwitches", STOCK_TEAM_CHANGE, {})):
             function = self.object(name, "Function", index=0x55)
             self.children(function, [integer(*item) for item in variables.items()])
-            code = tail.ljust(SIZES[name], b"\x0b") if name == "CheckBotCount" else tail.rjust(SIZES[name], b"\x0b")
+            code = tail.ljust(SIZES[name], b"\x0b") if name.startswith("Check") else tail.rjust(SIZES[name], b"\x0b")
             self.code[name] = self.allot(len(code))
             self.write(self.code[name], code)
             self.write(function + bot_fill.SCRIPT, struct.pack("<Ii", self.code[name], len(code)))
@@ -60,7 +70,8 @@ class Memory:
         teams, team, team_info = self.object("Teams", "ArrayProperty", TEAMS), self.object("Teams", "ObjectProperty"), self.object("FoxTeamInfo", "Class")
         self.word(teams + bot_fill.INNER, team)
         self.word(team + bot_fill.PROPERTY_CLASS, team_info)
-        self.children(team_info, [integer("ValidPlayerSize", TEAM_SIZE)])
+        self.children(team_info, [integer("ValidPlayerSize", TEAM_SIZE), integer("HumanSize", TEAM_HUMANS)])
+        self.children(tdm, [functions.pop()])
         self.children(fox, [self.object("MaxBotCount", "FloatProperty"), integer("MaxBotCount", 0x12622F40), teams, *functions])
         self.children(info, [integer("MaxPlayers", 0x14A5DF20)])
 
@@ -136,8 +147,8 @@ class World:
             for _ in range(arguments[0][1]):
                 self.bots.append(255 if self.mode == "lobby" else self.smaller_team())
         elif name == KILL:
-            self.killed += 1
             if arguments[0][1] in self.bots:
+                self.killed += 1
                 self.bots.remove(arguments[0][1])
         elif name == LOBBY:
             assert not arguments
@@ -233,7 +244,7 @@ class World:
 class BotFillTests(unittest.TestCase):
     def patched(self):
         memory = Memory()
-        self.assertTrue(bot_fill.patch(memory, memory, GAME_OFFSET))
+        self.assertTrue(bot_fill.patch(memory, memory, GAME_OFFSET, memory.team_game))
         return memory
 
     def test_players_and_bots_together_fill_up_to_the_number(self):
@@ -258,21 +269,23 @@ class BotFillTests(unittest.TestCase):
         self.assertEqual(World(memory, 8, players=(0, 1) * 4, bots=(0, 1, 0, 1, 255, 255), mode="lobby").check(), (0, 0, 0))
         self.assertEqual(World(memory, 8, players=(0,), bots=(0,) * 8, mode="alone").check(), (7, 0, 0))
         everyone_there = World(memory, 8, players=(0,), bots=(0,) * 7, mode="alone")
-        self.assertEqual((everyone_there.check(), everyone_there.killed), ((7, 0, 0), 1), "only the look for a bot without a team")
+        self.assertEqual((everyone_there.check(), everyone_there.killed), ((7, 0, 0), 0))
 
-    def test_a_bot_that_came_in_the_countdown_gets_a_team(self):
+    def test_bots_without_a_team_get_one_in_the_match(self):
         memory = self.patched()
-        match = World(memory, 8, players=(0, 1), bots=(0, 1, 0, 1, 0, 255))
-        self.assertEqual(match.check(), (3, 3, 0))
-        match = World(memory, 6, bots=(0, 1, 0, 1, 255, 255))
-        self.assertEqual([match.check() for _ in range(3)], [(2, 3, 1), (3, 3, 0), (3, 3, 0)], "one each time")
+        for bots in (0, 1, 0, 1, 0, 255), (0, 1, 0, 255, 255, 255), (255,) * 6:
+            match = World(memory, 8, players=(0, 1), bots=bots)
+            self.assertEqual((match.check(), match.killed), ((3, 3, 0), bots.count(255)))
+            self.assertEqual((match.check(), match.killed), ((3, 3, 0), bots.count(255)), "and stays so")
+        self.assertEqual(World(memory, 8, players=(0, 1), bots=(0, 1, 0, 1, 0, 1, 255, 255)).check(), (3, 3, 0))
+        match = World(memory, 24, seats=32, bots=(255,) * 24)
+        self.assertEqual([match.check() for _ in range(2)], [(8, 8, 8), (12, 12, 0)], "16 each time")
 
     def test_teams_two_apart_are_evened_out(self):
         memory = self.patched()
         match = World(memory, 4, players=(0, 1, 1), bots=(1,))
         self.assertEqual(match.check(), (1, 0, 0), "1 v 3 becomes 2 v 2")
-        killed = match.killed
-        self.assertEqual((match.check(), match.killed), ((1, 0, 0), killed + 1), "and stays so")
+        self.assertEqual((match.check(), match.killed), ((1, 0, 0), 1), "and stays so")
         match = World(memory, 8, players=(0, 1, 0, 1, 1), bots=(0, 1, 1))
         self.assertEqual(match.check(), (2, 1, 0), "3 v 5 becomes 4 v 4")
         self.assertEqual(World(memory, 7, players=(0, 1, 1), bots=(0, 0, 1, 1)).check(), (2, 2, 0), "3 v 4 is even enough")
@@ -280,10 +293,51 @@ class BotFillTests(unittest.TestCase):
         self.assertEqual(World(memory, 2, players=(1, 1, 1)).check(), (0, 0, 0))
         self.assertEqual(World(memory, 4, players=(0, 1, 1), bots=(1,), mode="lobby").check(), (0, 1, 0), "the countdown does it")
 
+    def test_it_settles(self):
+        memory, numbers = self.patched(), random.Random(7)
+        for _ in range(300):
+            mode = numbers.choice(("teams", "teams", "alone", "lobby"))
+            teams = (0,) if mode == "alone" else (0, 1, 255) if mode == "lobby" else (0, 1)
+            wanted, seats = numbers.randrange(17), numbers.randrange(2, 17)
+            players = [numbers.choice(teams) for _ in range(numbers.randrange(seats + 1))]
+            bots = [numbers.choice((*teams, 255)) for _ in range(numbers.randrange(17))]
+            world = World(memory, wanted, seats, bots, players, mode)
+            said = f"{mode} {wanted}/{seats} players {players} bots {bots}"
+            for _ in range(8):
+                left = world.check()
+            killed = world.killed
+            self.assertEqual((world.check(), world.killed), (left, killed), said)
+            self.assertEqual(sum(left), max(0, min(wanted, seats) - len(players)), said)
+            if mode == "teams":
+                sizes = [left[team] + players.count(team) for team in (0, 1)]
+                self.assertTrue(abs(sizes[0] - sizes[1]) < 2 or not left[sizes[1] > sizes[0]], said)
+
+    def test_a_bot_that_does_not_come(self):
+        match = World(self.patched(), 8, players=(0, 1), bots=(0, 1, 255))
+        match.smaller_team = lambda: 255   # the next bot has no team either
+        self.assertEqual((match.check(), match.killed), ((1, 1, 4), 1), "no second try before the next check")
+
+    def test_a_player_can_change_teams(self):
+        memory = Memory()
+        before = memory.script("CheckPendingTeamSwitches")
+        self.assertTrue(bot_fill.patch(memory, memory, GAME_OFFSET, memory.team_game))
+        # Teams[1] of the first condition and Teams[0] of the second: the address stands there twice
+        size, humans = struct.pack("<Q", TEAM_SIZE), struct.pack("<Q", TEAM_HUMANS)
+        parts = before.split(size)
+        self.assertEqual(len(parts), 9)
+        self.assertEqual(memory.script("CheckPendingTeamSwitches"), b"".join(
+            part + after for part, after in zip(parts, [size, size, humans, humans] * 2 + [b""])))
+
+    def test_team_changes_also_work_when_the_first_mode_has_no_teams(self):
+        teams, alone = self.patched(), Memory("FoxGameMP_DM")
+        self.assertTrue(bot_fill.patch(alone, alone, GAME_OFFSET, alone.team_game))
+        for name in SIZES:
+            self.assertEqual(alone.script(name), teams.script(name))
+
     def test_a_join_runs_the_check(self):
         memory = Memory()
         before = {name: memory.script(name) for name in SIZES}
-        self.assertTrue(bot_fill.patch(memory, memory, GAME_OFFSET))
+        self.assertTrue(bot_fill.patch(memory, memory, GAME_OFFSET, memory.team_game))
         for name, bots in ("Login", 0x126219D0), ("SwitchPlayerFromSpectateMode", 0x1489C080):
             old, new = before[name], memory.script(name)
             at = old.index(b"\x82\x97\x00")   # the condition of the `if`, after JUMP_IF_NOT and the end of the `if`
@@ -303,16 +357,17 @@ class BotFillTests(unittest.TestCase):
     def test_it_is_done_once(self):
         memory = self.patched()
         once = {name: memory.script(name) for name in SIZES}
-        self.assertFalse(bot_fill.patch(memory, memory, GAME_OFFSET))
+        self.assertFalse(bot_fill.patch(memory, memory, GAME_OFFSET, memory.team_game))
         self.assertEqual({name: memory.script(name) for name in SIZES}, once)
 
     def test_other_code_is_left_alone(self):
-        for name, offset in ("CheckBotCount", 40), ("Login", 440), ("SwitchPlayerFromSpectateMode", 260):
+        for name, offset in (("CheckBotCount", 40), ("Login", 440), ("SwitchPlayerFromSpectateMode", 260),
+                             ("CheckPendingTeamSwitches", 300)):
             memory = Memory()
             memory.write(memory.code[name] + offset, b"\xee")
             before = dict(memory.bytes)
             with self.assertRaisesRegex(bot_fill.Unexpected, name):
-                bot_fill.patch(memory, memory, GAME_OFFSET)
+                bot_fill.patch(memory, memory, GAME_OFFSET, memory.team_game)
             self.assertEqual(memory.bytes, before)
 
     def test_a_game_it_does_not_fit_keeps_running(self):
@@ -320,6 +375,7 @@ class BotFillTests(unittest.TestCase):
         game = GameProcess.__new__(GameProcess)
         game.proc = game.engine = game.objects = memory
         game.port, game.layout = 7777, SimpleNamespace(off=lambda *_: GAME_OFFSET)
+        game._classes = {"FoxGameMP_TDM": memory.team_game}
         with self.assertLogs("blr_node", "INFO") as logs:
             self.assertTrue(game._patch_bot_fill())
         self.assertIn("make room", logs.output[0])

@@ -563,7 +563,8 @@ class GameProcess:
         """Lets a bot leave for each player, so that `bots` is what players and bots fill up to. True when it does."""
         log = logging.getLogger("blr_node")
         try:
-            if bot_fill.patch(self.engine, self.objects, self.layout.off("WorldInfo", "Game")):
+            if bot_fill.patch(self.engine, self.objects, self.layout.off("WorldInfo", "Game"),
+                              self._class_ptr("FoxGameMP_TDM")):
                 log.info("patched FoxGame.CheckBotCount in RAM: bots make room for players")
             return True
         except Exception as exc:
