@@ -165,11 +165,11 @@ class LobbyTests(RuntimeBase):
         await self.configure(**MATCHES, map_index=0, upcoming=[], match_mutators=[HEAD, HEAD, HEAD], shuffle=True)
         self.assertEqual((self.slot.spec.map_index, self.slot.spec.upcoming), (at, order))
         # An older editor does not send the new settings.
-        await self.sup.set_servers([{"name": "A", **MATCHES, "map": "Metro", "mode": "TDM"}])
+        await self.sup.save_server("A", {**MATCHES, "map": "Metro", "mode": "TDM"})
         self.assertEqual((self.slot.spec.map_index, self.slot.spec.upcoming), (at, order))
         self.assertEqual(self.slot.spec.match_mutators, [HEAD] * 3)
         # And other matches drop them.
-        await self.sup.set_servers([{"name": "A", "maps": ["Metro"], "modes": ["TDM"]}])
+        await self.sup.save_server("A", {"maps": ["Metro"], "modes": ["TDM"]})
         self.assertEqual((self.slot.spec.match_mutators, self.slot.spec.shuffle, self.slot.spec.upcoming), ([], False, []))
 
 
