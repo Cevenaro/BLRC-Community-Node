@@ -251,6 +251,16 @@ class Engine:
                     raise JobTimeout("game thread did not run the job")
                 time.sleep(0.02)
 
+    def write_all(self, writes: list[tuple[int, bytes]]) -> None:
+        """Writes (address, bytes) pairs on the game thread: no script or function runs between two of them, or while
+        one is half written."""
+        code, data = b"", b""
+        for address, new in writes:
+            code += (b"\xbe" + _p(self.base + JOB_DATA + len(data)) + b"\xbf" + _p(address)   # esi, edi
+                     + b"\xb9" + _p(len(new)) + b"\xf3\xa4")                                  # ecx, rep movsb
+            data += new
+        self.run(b"\x56\x57\xfc" + code + b"\x5f\x5e\xc3", data)
+
     def mark_dedicated(self) -> bool:
         """WorldInfo.NetMode = dedicated. `open` runs InitGame, which only skips the pregame lobby when this is
         already set, and `listen()` writes it too late (after that InitGame)."""

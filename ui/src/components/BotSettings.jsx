@@ -50,5 +50,5 @@ export function BotStatus({ saved, active }) {
 }
 
 export function BotHint() {
-  return <p className="text-xs text-slate-400">Changing only bot difficulty takes effect next match without a restart. Stock turns off Better Bots, not the bots themselves.</p>;
+  return <p className="text-xs text-slate-400">Bots make room for players: with 8 bots, 3 players play with 5 bots. Changing only bot difficulty takes effect next match without a restart. Stock turns off Better Bots, not the bots themselves.</p>;
 }
