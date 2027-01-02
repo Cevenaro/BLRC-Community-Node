@@ -21,6 +21,7 @@
 #define VT_PAWN 0x01288958u
 #define VT_SUIT 0x012a4258u
 #define PROCESS_INTERNAL 0x00445ef0u
+#define BOT_CLASS 0x01497ec8u
 #define TURN 65536.0
 #define HZ 30.0
 
@@ -56,7 +57,7 @@ static int text_count;
 static BYTE* info;
 static BYTE* state;
 static void* actors[1];
-static BYTE world[0x200], level[0x100], ask_function[0x100], send_function[0x100];
+static BYTE world[0x200], level[0x100], ask_function[0x100], send_function[0x100], bot_class[0x100], own_table[0x4e0];
 static DWORD function_key[1] = { 0x4321u }, parms_key[1] = { 0x1234u };
 static double now, engine_start;
 static int stock_calls, failures, checks;
@@ -167,7 +168,7 @@ static void jump(DWORD at, void* to) {
 }
 
 static void build_game(const char* file) {
-    static const DWORD areas[][2] = { { 0x00440000u, 0x20000u }, { 0x01280000u, 0x40000u }, { 0x01370000u, 0x120000u } };
+    static const DWORD areas[][2] = { { 0x00440000u, 0x20000u }, { 0x01280000u, 0x40000u }, { 0x01370000u, 0x130000u } };
     DWORD old;
     DWORD size = 0;
     HANDLE f;
@@ -186,6 +187,7 @@ static void build_game(const char* file) {
     AT(void*, VT_PAWN, 0x3fc) = view_place;
     *(void**)0x0146af90 = world;
     *(DWORD**)0x0144f7c4 = function_key;
+    *(void**)BOT_CLASS = bot_class;
     *(DWORD**)0x0144f7c8 = parms_key;
     AT(void*, world, 0x50) = level;
     AT(void*, level, 0x3c) = actors;
@@ -228,6 +230,7 @@ static Player* join(int bot, void* at) {
     p->pri = (BYTE*)object(0, 0);
     AT(int, p->pri, 0x1f8) = 300 + player_count;
     p->pc = (BYTE*)object(bot ? VT_BOT : VT_PLAYER, at);
+    AT(void*, p->pc, 0x34) = bot ? bot_class : world;
     AT(void*, p->pc, 0x1d0) = p->pri;
     AT(void*, p->pc, 0x1d8) = AT(void*, info, 0x460);
     AT(void*, info, 0x460) = p->pc;
@@ -490,13 +493,16 @@ static void death_by_a_player(void) {
     check(text_count == 8, "a player who has not asked gets nothing");
 }
 
-static void death_by_a_bot(void) {
+static void death_by_a_bot(int better) {
     Player *a, *b;
     int i;
 
-    start("a death by a bot", 1, 1);
+    start(better ? "a death by a bot of Better Bots" : "a death by a bot", 1, 1);
     a = &players[0];
     b = &players[1];
+    if (better) {
+        AT(void*, b->pc, 0) = own_table;   /* Better Bots gives its bots a changed copy of the table */
+    }
     AT(void*, b->pc, 0x400) = a->pawn;
     request(a, L"K1");
     for (i = 0; i < 8 * (int)HZ; i++) {
@@ -518,6 +524,14 @@ static void death_by_a_bot(void) {
         check(fabs(texts[0].pitch[1] - turn[0]) < 50.0, "and down to his middle");
         printf("a bot: %d %d %d characters\n", texts[0].length, texts[1].length, texts[2].length);
     }
+    start("a death by somebody else", 1, 1);
+    AT(void*, players[1].pc, 0) = own_table;
+    AT(void*, players[1].pc, 0x34) = world;
+    request(&players[0], L"K1");
+    run(2.0);
+    die(&players[0], &players[1]);
+    run(0.5);
+    check(text_count == 0, "a controller that is neither a player nor a bot that walks is left alone");
     start("a bot whose target is taken away", 1, 2);
     AT(void*, players[1].pc, 0x400) = players[0].pawn;
     AT(void*, players[2].pc, 0x400) = players[0].pawn;
@@ -836,7 +850,8 @@ int main(int argc, char** argv) {
     texts = (Text*)calloc(TEXTS, sizeof(Text));
     build_game(argc > 1 ? argv[1] : "job.bin");
     death_by_a_player();
-    death_by_a_bot();
+    death_by_a_bot(0);
+    death_by_a_bot(1);
     everybody_at_once();
     leaving();
     levels();

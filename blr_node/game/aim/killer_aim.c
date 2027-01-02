@@ -138,6 +138,7 @@ static int AimWrite(const AimSeat* seat, float died, int number, int part, int i
     int n = 0;
     int i;
 
+    old.yaw = old.pitch = 0;
     text->length = text->full = 0;
     text->at[text->length++] = 'K';
     text->at[text->length++] = '1';
@@ -177,9 +178,15 @@ static int AimWrite(const AimSeat* seat, float died, int number, int part, int i
 #define AIM_VT_PLAYER 0x0128a150u          /* FoxPC */
 #define AIM_VT_BOT    0x012aaf30u          /* FoxAIControllerInterface_Idler, all bots that walk */
 #define AIM_VT_PAWN   0x01288958u          /* FoxPawn on foot: no Hardsuit, no turret, no depot bot */
+#define AIM_CLASS_BOT 0x01497ec8u          /* where the game keeps the class of AIM_VT_BOT */
 
 static int AimIsPawn(void* p) {
     return p && AIM_AT(Aim32, p, 0) == AIM_VT_PAWN && (AIM_AT(Aim32, p, 0xb0) & 8u) == 0u;
+}
+
+/* Better Bots gives every bot that it plays a table of its own, so the class counts too. */
+static int AimIsBot(void* c) {
+    return AIM_AT(Aim32, c, 0) == AIM_VT_BOT || (AIM_AT(void*, c, 0x34) && AIM_AT(void*, c, 0x34) == AIM_GLOBAL(void*, AIM_CLASS_BOT));
 }
 
 static void AimCall(void* target, void* function, void* parms) {
@@ -467,26 +474,26 @@ static void AimRun(AimState* s) {
         s->seats[i].there = 0;
     }
     for (c = AIM_AT(void*, info, 0x460), n = 0; c && n < 128; c = AIM_AT(void*, c, 0x1d8), n++) {
-        Aim32 kind = AIM_AT(Aim32, c, 0);
         void* pawn = AIM_AT(void*, c, 0x1cc);
+        int bot = AimIsBot(c);
         AimPlayer* player;
         AimSeat* seat;
-        if ((AIM_AT(Aim32, c, 0xb0) & 8u) != 0u || (kind != AIM_VT_PLAYER && kind != AIM_VT_BOT)) {
+        if ((AIM_AT(Aim32, c, 0xb0) & 8u) != 0u || (!bot && AIM_AT(Aim32, c, 0) != AIM_VT_PLAYER)) {
             continue;
         }
         if (AimIsPawn(pawn) && AIM_AT(int, pawn, 0x2dc) > 0) {
             seat = AimSit(s, c, pawn);
             if (seat) {
                 seat->there = 1;
-                seat->bot = kind == AIM_VT_BOT;
-                if (seat->bot) {
+                seat->bot = (Aim8)bot;
+                if (bot) {
                     AimWatchBot(seat, c, pawn, now, dt);
                 } else {
                     AimWatchPlayer(seat, c, pawn, now);
                 }
             }
         }
-        player = kind == AIM_VT_PLAYER ? AimPlayerOf(s, c, 0) : (AimPlayer*)0;
+        player = bot ? (AimPlayer*)0 : AimPlayerOf(s, c, 0);
         if (player) {
             player->seen = s->ticks;
             if (player->asked) {
