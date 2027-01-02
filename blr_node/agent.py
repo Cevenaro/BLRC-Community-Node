@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import __version__, log
+from . import log
 from .clientpack import KNOWN_EXE_SHA256, sha256
 from .config import Config
 from .identity import code_for, ensure
@@ -69,7 +69,7 @@ async def run(cfg: Config, stop_on_stdin: bool = False) -> None:
     if not cfg.public_host:
         cfg.public_host = "127.0.0.1"
         logger.warning("[node] public_host was empty; defaulting to 127.0.0.1 (set your host IP/domain in config.toml or Web Panel > Settings for remote players)")
-    logger.info(f"{RELEASE} ({__version__}) '{cfg.name}' ({cfg.region or 'no region'}), code {onboard_code}, "
+    logger.info(f"{RELEASE} '{cfg.name}' ({cfg.region or 'no region'}), code {onboard_code}, "
                 f"public host {cfg.public_host or '-'}, ports {cfg.port_range[0]}-{cfg.port_range[1]}, "
                 f"{len(cfg.servers)} persistent server(s)")
     link = Link(cfg)

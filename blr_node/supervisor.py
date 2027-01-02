@@ -252,6 +252,20 @@ class Supervisor:
             self.cfg.servers = kept
             config_mod.save_servers(self.cfg)
 
+    def waiting(self) -> list[ServerSpec]:
+        """Saved servers without a slot: the node was full, or an operator stopped them."""
+        names = {slot.spec.name for slot in self.slots.values()}
+        return [s for s in self.cfg.servers if s.name not in names]
+
+    def forget_waiting(self, name: str) -> bool:
+        """Deletes a saved server that has no slot. Leaves every other server alone."""
+        spec = next((s for s in self.waiting() if s.name == name), None)
+        if spec is None:
+            return False
+        self._forget(spec)
+        logger.info(f"{name}: deleted from the panel")
+        return True
+
     def update_boot_concurrency(self, limit: int) -> None:
         limit = max(0, int(limit or 0))
         self.cfg.boot_concurrency = limit

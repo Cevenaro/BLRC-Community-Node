@@ -10,6 +10,7 @@ import json
 import mimetypes
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 from .. import config as config_mod
 from .. import log
@@ -215,6 +216,8 @@ class Panel:
             return self._ok(self._onboarding_request(req))
         if path == "/api/onboarding/register" and method == "POST":
             return self._ok(await self._onboarding_register(req))
+        if path.startswith("/api/servers/waiting/") and method == "DELETE":
+            return self._ok(self._delete_waiting(unquote(path[len("/api/servers/waiting/"):])))
         if path.startswith("/api/servers/") and method == "DELETE":
             key = path[len("/api/servers/"):].strip("/")
             return self._ok(await self._delete_server(key))
@@ -330,10 +333,12 @@ class Panel:
 
     def _servers(self) -> dict:
         if self.supervisor is None:
-            return {"servers": [], "log": "", "max_servers": self.cfg.max_servers,
+            return {"servers": [], "waiting": [], "log": "", "max_servers": self.cfg.max_servers,
                     "port_range": list(self.cfg.port_range), "tier": getattr(self.cfg, "tier", "community")}
         lines = self.supervisor.tail_log(200)
         return {"servers": self.supervisor.describe(), "log": "\n".join(lines),
+                "waiting": [{"name": s.name, "map": s.map, "mode": s.mode, "maps": s.maps, "modes": s.modes,
+                             "max_players": s.max_players} for s in self.supervisor.waiting()],
                 "max_servers": self.cfg.max_servers, "port_range": list(self.cfg.port_range),
                 "tier": getattr(self.cfg, "tier", "community")}
 
@@ -529,6 +534,13 @@ class Panel:
         if slot is None:
             raise HttpError(404, "no such server")
         await self.supervisor.stop(key, "deleted from the panel", forget=True)
+        return {"ok": True}
+
+    def _delete_waiting(self, name: str) -> dict:
+        if self.supervisor is None:
+            raise HttpError(503, "The supervisor is not running")
+        if not self.supervisor.forget_waiting(name):
+            raise HttpError(404, "This server is running now, or was already deleted.")
         return {"ok": True}
 
     async def _server_action(self, key: str, action: str, req: dict | None = None) -> dict:

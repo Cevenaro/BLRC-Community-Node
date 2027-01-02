@@ -165,7 +165,7 @@ function ServerEditor({ live, activeDifficulty, creating, onClose, onSaved }) {
     setBusy(true);
     setMsg(null);
     let servers;
-    const presetOnly = !creating && difficultyOnly(form, initial);
+    const presetOnly = !creating && !!live.key && difficultyOnly(form, initial);
     if (presetOnly) {
       // Keep the roster, but never replay a stale rotation or launch options from another lobby.
       servers = all.map(({ name }) => name === form.name
@@ -185,7 +185,9 @@ function ServerEditor({ live, activeDifficulty, creating, onClose, onSaved }) {
       const started = res.started || [];
       const updated = res.updated || [];
       let text = 'Saved.';
-      if (started.includes(next.name)) {
+      if (res.waiting?.includes(next.name)) {
+        text = `Saved. ${next.name} waits for a free place, this node is full.`;
+      } else if (started.includes(next.name)) {
         text = `Started ${next.name} in persistent FoxEntry.`;
       } else if (restarted.includes(next.name)) {
         text = `Saved — restarting ${next.name} because launch URL options changed.`;
@@ -210,8 +212,7 @@ function ServerEditor({ live, activeDifficulty, creating, onClose, onSaved }) {
       if (live?.key) {
         await api.del(`/servers/${live.key}`);
       } else {
-        const servers = (all || []).filter((s) => s.name !== live?.name);
-        await api.put('/rotation', { servers });
+        await api.del(`/servers/waiting/${encodeURIComponent(live.name)}`);
       }
       onSaved({ tone: 'amber', text: `Deleted persistent server ${live.name}.` });
       onClose();
@@ -331,12 +332,14 @@ export default function Servers() {
   const [editing, setEditing] = useState(null);
   const [creating, setCreating] = useState(false);
   const [confirm, setConfirm] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
   const [kickTarget, setKickTarget] = useState(null);
   const [kickReason, setKickReason] = useState('Kicked by node owner');
   const [busy, setBusy] = useState('');
   const [msg, setMsg] = useState(null);
 
   const rows = data?.servers || [];
+  const waiting = data?.waiting || [];
   const selected = rows.find((r) => r.key === selectedKey) || null;
 
   const log = useMemo(() => {
@@ -372,6 +375,22 @@ export default function Servers() {
     } catch (e) {
       setMsg({ tone: 'red', text: errMsg(e) });
     } finally {
+      setBusy('');
+    }
+  };
+
+  const doDelete = async () => {
+    const { name } = deleteTarget;
+    setBusy(`${name}:delete`);
+    setMsg(null);
+    try {
+      await api.del(`/servers/waiting/${encodeURIComponent(name)}`);
+      setMsg({ tone: 'amber', text: `Deleted ${name}.` });
+      await reload();
+    } catch (e) {
+      setMsg({ tone: 'red', text: errMsg(e) });
+    } finally {
+      setDeleteTarget(null);
       setBusy('');
     }
   };
@@ -412,7 +431,7 @@ export default function Servers() {
           <Button
             variant="primary"
             icon={Plus}
-            disabled={rows.length >= (data.max_servers || 99)}
+            disabled={rows.length + waiting.length >= (data.max_servers || 99)}
             onClick={() => setCreating(true)}
           >
             Add server
@@ -557,6 +576,41 @@ export default function Servers() {
         />
       </Card>
 
+      {waiting.length > 0 && (
+        <Card title={`Not running (${waiting.length})`}>
+          <p className="mb-3 text-xs text-slate-400">
+            {rows.length >= (data.max_servers || 99)
+              ? `This node runs at most ${data.max_servers} servers. Delete a server or raise Max servers in Settings to make room for these.`
+              : 'These servers start at the next save or node start. To start one now, open Customise and press Apply.'}
+          </p>
+          <Table
+            rows={waiting}
+            rowKey={(r) => r.name}
+            columns={[
+              { label: 'Server', render: (r) => <span className="font-medium text-slate-100">{r.name}</span> },
+              {
+                label: 'Map / Mode',
+                render: (r) => (
+                  <span className="text-slate-200">{r.map} <Pill color="sky" className="ml-1">{r.mode}</Pill></span>
+                ),
+              },
+              {
+                label: '',
+                className: 'text-right',
+                render: (r) => (
+                  <div className="flex flex-wrap justify-end gap-1.5">
+                    <Button size="sm" icon={SlidersHorizontal} onClick={() => setEditing(r)}>Customise</Button>
+                    <Button size="sm" variant="danger" icon={Trash2} disabled={!!busy} onClick={() => setDeleteTarget(r)}>
+                      Delete
+                    </Button>
+                  </div>
+                ),
+              },
+            ]}
+          />
+        </Card>
+      )}
+
       <Card
         title={selected ? `${selected.name} log (click title again for full node log)` : 'Node log'}
         actions={selected && <Button size="sm" onClick={() => setSelectedKey(null)}>Show all</Button>}
@@ -616,6 +670,22 @@ export default function Servers() {
             : confirm?.action === 'stop'
               ? 'Stops the BLR.exe process on this slot and disconnects any players. Use Delete inside Customise if you also want to remove it from persistent servers.'
               : 'Restarts the BLR.exe process on this port. Connected players are disconnected and the slot boots back into FoxEntry.'}
+        </p>
+      </Modal>
+
+      <Modal
+        open={!!deleteTarget}
+        title={`Delete ${deleteTarget?.name}?`}
+        onClose={() => setDeleteTarget(null)}
+        footer={(
+          <>
+            <Button onClick={() => setDeleteTarget(null)}>Cancel</Button>
+            <Button variant="danger" busy={busy.endsWith(':delete')} onClick={doDelete}>Delete</Button>
+          </>
+        )}
+      >
+        <p className="text-sm text-slate-300">
+          Removes this server and its settings from the node. The running servers are not touched.
         </p>
       </Modal>
 

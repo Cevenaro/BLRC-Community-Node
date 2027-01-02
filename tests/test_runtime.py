@@ -810,6 +810,31 @@ class OverLimitTests(RuntimeBase):
         self.assertEqual((res["restarted"], res["waiting"]), (["A"], ["Waiting", "C"]))
         self.assertEqual(self.running(), ["A", "B"])
 
+    async def request(self, method, path):
+        return await self.panel._api({"method": method, "path": path, "query": "", "headers": {}, "body": b"", "token": ""})
+
+    async def test_waiting_servers_are_listed_and_can_be_deleted(self):
+        self.cfg.servers[3].name = "C [8X BOTS] 50%/é"
+        with self.assertRaises(HttpError) as ctx:   # not signed in
+            await self.request("DELETE", "/api/servers/waiting/Waiting")
+        self.assertEqual(ctx.exception.status, 401)
+        with patch.object(self.panel.store, "user_for", return_value={"username": "owner"}):
+            self.assertEqual([r["name"] for r in self.panel._servers()["waiting"]], ["Waiting", "C [8X BOTS] 50%/é"])
+            await self.request("DELETE", "/api/servers/waiting/C%20%5B8X%20BOTS%5D%2050%25%2F%C3%A9")
+            self.assertEqual([s.name for s in config_mod.load(self.cfg.path).servers], ["Waiting", "A", "B"])
+            for name in ("A", "missing"):   # a running server is not deleted this way
+                with self.assertRaises(HttpError) as ctx:
+                    await self.request("DELETE", f"/api/servers/waiting/{name}")
+                self.assertEqual(ctx.exception.status, 404)
+        self.assertEqual(self.running(), ["A", "B"])
+
+    async def test_deleting_a_waiting_server_does_not_start_a_stopped_one(self):
+        await self.sup.stop(self.b.key, "stopped from the panel")
+        self.assertEqual([r["name"] for r in self.panel._servers()["waiting"]], ["Waiting", "B", "C"])
+        self.panel._delete_waiting("Waiting")
+        self.assertEqual(self.running(), ["A"])
+        self.assertEqual([r["name"] for r in self.panel._servers()["waiting"]], ["B", "C"])
+
     async def test_bot_difficulty_alone_can_be_saved(self):
         names = [{"name": r["name"]} for r in self.rows()]
         names[1]["bot_difficulty"] = "easy"

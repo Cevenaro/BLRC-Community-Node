@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from websockets.asyncio.server import serve  # noqa: E402
 
 from blr_node import config as config_mod  # noqa: E402
+from blr_node.release import RELEASE  # noqa: E402
 from blr_node.link import Link, ORDERS, PROTOCOL  # noqa: E402
 from blr_node.shim import Tickets  # noqa: E402
 
@@ -99,6 +100,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.1)
             hello = next(m for m in main.received if m["type"] == "hello")
             self.assertEqual(hello["protocol"], PROTOCOL)
+            self.assertEqual(hello["version"], RELEASE.removeprefix("BLRC Community Node v"))
             self.assertEqual(hello["orders"], ORDERS)
             self.assertEqual([m["match_uid"] for m in main.received if m["type"] == "match_end"][:1], ["abc"])
             self.assertTrue((tmp / "data" / "outbox.jsonl").read_text().strip(), "no ack yet: still on disk")
