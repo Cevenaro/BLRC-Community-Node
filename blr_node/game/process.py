@@ -278,6 +278,15 @@ class GameProcess:
         except Exception as exc:
             logging.getLogger("blr_node").warning("port %d: the killcam does not get the killer's aim: %s", self.port, exc)
 
+    def _log_killer_aim(self) -> None:
+        """At the end of a server, when anybody's killcam has asked."""
+        try:
+            stats = self._aim.stats() if self._aim is not None and self.proc.alive() else {}
+        except (OSError, struct.error):
+            return
+        if stats.get("asked"):
+            logging.getLogger("blr_node").info("port %d: killcam, %s", self.port, ", ".join(f"{k} {v}" for k, v in stats.items()))
+
     def set_bot_difficulty(self, difficulty: str) -> str:
         """Synchronously change the dedicated bot preset at boot/intermission. None opts out entirely (P2P)."""
         with self._lifecycle:
@@ -906,6 +915,7 @@ class GameProcess:
         proc = self.proc
         if proc is None:
             return
+        self._log_killer_aim()
         proc.terminate()   # raises WinError when the process cannot be ended
         self.proc = None
         self._mutators = None

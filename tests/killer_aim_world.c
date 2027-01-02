@@ -34,6 +34,7 @@ typedef struct Player {
     BYTE* line;
     BYTE* pri;
     int bot;
+    int still;                             /* stays where place() put it, and its body looks along x */
     double phase;
     double sent[64];                       /* moves on their way: the time of the player */
     double due[64];
@@ -337,7 +338,7 @@ static void move(Player* p) {
     double next = p->last ? p->sent[(p->last - 1) % 64] + 0.022 : now - 0.07;
     int i;
 
-    if (!p->pc || !p->pawn || AT(void*, p->pc, 0x1cc) != p->pawn) {
+    if (!p->pc || !p->pawn || AT(void*, p->pc, 0x1cc) != p->pawn || p->still) {
         return;
     }
     if (p->bot) {
@@ -364,6 +365,13 @@ static void move(Player* p) {
         AT(int, p->camera, 0x320) = (int)yaw_of(p, t) & 0xffff;
         AT(float, p->pc, 0x3f0) = (float)(t + 40.0 + p->phase);      /* the clock of his game */
     }
+}
+
+static void place(Player* p, float x, float y, float z) {
+    AT(float, p->pawn, 0x54) = x;
+    AT(float, p->pawn, 0x58) = y;
+    AT(float, p->pawn, 0x5c) = z;
+    AT(int, p->pawn, 0x64) = 0;
 }
 
 static void tick(void) {
@@ -523,6 +531,50 @@ static void death_by_a_bot(int better) {
         check(fabs((double)(short)(WORD)((int)texts[0].yaw[1] - turn[1])) < 200.0, "it looks at the player");
         check(fabs(texts[0].pitch[1] - turn[0]) < 50.0, "and down to his middle");
         printf("a bot: %d %d %d characters\n", texts[0].length, texts[1].length, texts[2].length);
+    }
+    for (i = 0; i < 2; i++) {              /* the target is gone in the same frame, or it is dead */
+        int k;
+        start("a bot after the shot that kills", 1, 1);
+        a = &players[0];
+        b = &players[1];
+        b->still = a->still = 1;
+        place(a, 2000.0f, 350.0f, 512.0f);
+        place(b, 0.0f, 0.0f, 1300.0f);
+        AT(void*, b->pc, 0x400) = a->pawn;
+        request(a, L"K1");
+        for (k = 0; k < 30; k++) {
+            b->pawn[0x207] = (BYTE)(k / 4);
+            tick();
+        }
+        b->pawn[0x207]++;
+        die(a, b);
+        if (i) AT(void*, b->pc, 0x400) = 0;
+        run(0.5);
+        check(text_count == 2 && texts[0].ms == 0 && texts[1].ms > 100, "samples up to the death and after it");
+        check(fabs(texts[0].yaw[0] - 1807.0) < 20.0 && fabs(texts[0].pitch[0] + 4162.0) < 20.0, "it looks at the player at the death");
+        for (k = 0; k < texts[1].samples; k++) {
+            check(fabs(texts[1].yaw[k] - 1807.0) < 20.0 && fabs(texts[1].pitch[k] + 4162.0) < 20.0, "and still looks there after it");
+        }
+    }
+    start("a target that passes behind a bot", 1, 1);
+    a = &players[0];
+    b = &players[1];
+    b->still = a->still = 1;
+    place(b, 0.0f, 0.0f, 512.0f);
+    place(a, -1000.0f, 176.0f, 512.0f);    /* 170 degrees */
+    AT(void*, b->pc, 0x400) = a->pawn;
+    request(a, L"K1");
+    for (i = 0; i < 60; i++) {
+        if (i == 45) {
+            place(a, -1000.0f, -176.0f, 512.0f);
+        }
+        b->pawn[0x207]++;
+        tick();
+    }
+    die(a, b);
+    run(0.5);
+    for (i = 0; i < 15; i++) {
+        check(fabs(texts[0].yaw[i] - 32768.0) < 2000.0 || fabs(texts[0].yaw[i] + 32768.0) < 2000.0, "it turns the short way");
     }
     start("a death by somebody else", 1, 1);
     AT(void*, players[1].pc, 0) = own_table;

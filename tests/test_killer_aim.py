@@ -254,13 +254,14 @@ class ProcessTests(unittest.TestCase):
         from blr_node.game import process
         self.process = process
         self.steps: list[str] = []
+        self.stats = [{"asked": 2, "deaths": 3, "messages": 11, "characters": 4000}]
         self.runtime = patch.object(killer_aim, "KillerAim", side_effect=self.runtime_start)
         self.factory = self.runtime.start()
         self.addCleanup(self.runtime.stop)
 
     def runtime_start(self, *_):
         self.steps.append("aim")
-        return Mock()
+        return Mock(**{"stats.side_effect": self.stats})
 
     def game(self):
         return self.process.GameProcess(Path("BLR.exe"), 7777, "FoxEntry?Game=x", "", 30, Path("layout.json"),
@@ -292,8 +293,19 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(self.steps[-3:], ["_enter_entry_flow", "set_bot_difficulty", "aim"])
         self.factory.assert_called_once_with(agent, Path("BLR.exe"), objects)
         self.assertIsNotNone(game._aim)
-        game._terminate()
+        with self.assertLogs("blr_node", level="INFO") as logs:
+            game._terminate()
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         ["port 7777: killcam, asked 2, deaths 3, messages 11, characters 4000"])
         self.assertIsNone(game._aim)
+
+    def test_nothing_to_tell_at_the_end(self):
+        for self.stats in ([{"asked": 0}], OSError("ReadProcessMemory failed"), struct.error("unpack")):
+            game = self.game()
+            self.boot(game)
+            with self.assertNoLogs("blr_node"):
+                game._terminate()
+            self.assertIsNone(game.proc)
 
     def test_switched_off(self):
         game = self.game()

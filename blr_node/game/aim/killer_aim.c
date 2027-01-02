@@ -279,31 +279,36 @@ static void AimWatchBot(AimSeat* seat, void* bot, void* pawn, float now, float d
     float eye[3];
     float line[3];
     int turn[3];
+    int fires;
     int i;
 
     if (AIM_AT(Aim8, pawn, 0x207) != seat->flash) {
         seat->flash = AIM_AT(Aim8, pawn, 0x207);
         seat->shot = now;
     }
-    want[0] = want[1] = eye[0] = eye[1] = eye[2] = 0.0f;
+    fires = now - seat->shot < 0.4f;
+    want[0] = fires ? seat->off[0] : 0.0f; /* after the shot that kills there is no target, and the bot does not look away at once */
+    want[1] = fires ? seat->off[1] : 0.0f;
+    eye[0] = eye[1] = eye[2] = 0.0f;
     if (target && (AIM_AT(Aim32, target, 0xb0) & 8u) == 0u && AIM_AT(int, target, 0x2dc) > 0 &&
         (AIM_AT(void*, pawn, 0x48c) || AIM_AT(void*, pawn, 0x384))) {    /* the game takes the eyes from one of these meshes */
         float off;
-        int fires = now - seat->shot < 0.4f;
         AIM_AT(ViewPlace*, pawn, 0)[0x3fc / 4](pawn, 0, eye, 0);
         for (i = 0; i < 3; i++) {
             line[i] = AIM_AT(float, target, 0x54 + 4 * i) - eye[i];
         }
         ((Rotation)AIM_ROTATION_OF)(line, 0, turn);
         off = (float)(short)(Aim16)(turn[1] - body);
+        want[0] = want[1] = 0.0f;
         if (fires || AimAbs(off) < 10923.0f) {
             want[0] = fires ? off : AimClamp(off, -2731.0f, 2731.0f);
             want[1] = AimClamp((float)(short)(Aim16)turn[0], -13653.0f, 13653.0f);
         }
     }
     for (i = 0; i < 2; i++) {
-        float most = 32768.0f * dt;        /* 180 degrees a second */
-        seat->off[i] = seat->end == 0u ? want[i] : seat->off[i] + AimClamp(want[i] - seat->off[i], -most, most);
+        float most = 32768.0f * dt;        /* 180 degrees a second, and the short way around */
+        float way = (float)(short)(Aim16)AimRound(want[i] - seat->off[i]);
+        seat->off[i] = seat->end == 0u ? want[i] : (float)(short)(Aim16)AimRound(seat->off[i] + AimClamp(way, -most, most));
     }
     AimAdd(seat, now, (Aim32)(body + AimRound(seat->off[0])), (Aim32)AimRound(seat->off[1]), eye);
 }
@@ -496,9 +501,12 @@ static void AimRun(AimState* s) {
         player = bot ? (AimPlayer*)0 : AimPlayerOf(s, c, 0);
         if (player) {
             player->seen = s->ticks;
-            if (player->asked) {
-                AimWatchDeath(s, player, c, now);
-            }
+        }
+    }
+    for (i = 0; i < AIM_SEATS; i++) {      /* now that everybody's aim of this frame is known */
+        AimPlayer* player = &s->players[i];
+        if (player->who && player->seen == s->ticks && player->asked) {
+            AimWatchDeath(s, player, player->who, now);
         }
     }
     for (i = 0; i < AIM_SEATS; i++) {      /* who left, or is dead for a second */
