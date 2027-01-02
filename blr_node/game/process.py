@@ -163,6 +163,8 @@ class GameProcess:
         self._bots = None
         self._bot_settings_time = 0.0
         self._bot_trace = False
+        self.killer_aim = True   # [game] killcam_aim, set before boot
+        self._aim = None
         self.proc: Process | None = None
         self.engine: Engine | None = None
         # Held by boot() for its whole run and by stop(); `_cancel` is the cooperative stop request (see boot()).
@@ -265,6 +267,16 @@ class GameProcess:
         self._enter_entry_flow()
         if self._bot_difficulty is not None:
             self.set_bot_difficulty(self._bot_difficulty)
+        if self.killer_aim:
+            self._start_killer_aim()
+
+    def _start_killer_aim(self) -> None:
+        """The last step of a boot, and the server is complete without it."""
+        try:
+            from .killer_aim import KillerAim
+            self._aim = KillerAim(self.engine, self.exe, self.objects)
+        except Exception as exc:
+            logging.getLogger("blr_node").warning("port %d: the killcam does not get the killer's aim: %s", self.port, exc)
 
     def set_bot_difficulty(self, difficulty: str) -> str:
         """Synchronously change the dedicated bot preset at boot/intermission. None opts out entirely (P2P)."""
@@ -898,6 +910,7 @@ class GameProcess:
         self.proc = None
         self._mutators = None
         self._bots = None
+        self._aim = None
         self.active_bot_difficulty = "stock"
         proc.close()
 

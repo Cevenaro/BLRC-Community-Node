@@ -294,6 +294,7 @@ class Config:
     boot_concurrency: int = 0  # game servers allowed to boot at the same time (0 = no limit); see supervisor._boot_worker
     heartbeat: int = 10
     poll: float = 2.0
+    killcam_aim: bool = True    # after a death, send the killer's aim to players whose killcam asks for it
     # Health checks (supervisor): a running server whose engine tick counter does not move for `watchdog_seconds` is
     # frozen (map loads block the game thread for ~15 s, so keep this well above that); one poll or admin operation
     # that has not returned after `operation_deadline` s is stuck (the longest job is `open` with 120 s); this many
@@ -495,6 +496,7 @@ def load(path: str | Path) -> Config:
     cfg.boot_timeout = int(game.get("boot_timeout", cfg.boot_timeout))
     cfg.boot_concurrency = max(0, int(game.get("boot_concurrency", cfg.boot_concurrency)))
     cfg.poll = float(game.get("poll", cfg.poll))
+    cfg.killcam_aim = bool(game.get("killcam_aim", cfg.killcam_aim))
     cfg.watchdog_seconds = float(game.get("watchdog_seconds", cfg.watchdog_seconds))
     cfg.operation_deadline = float(game.get("operation_deadline", cfg.operation_deadline))
     cfg.max_poll_failures = int(game.get("max_poll_failures", cfg.max_poll_failures))

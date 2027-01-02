@@ -30,6 +30,7 @@ def _probe(cfg: config_mod.Config, game_map: str, mode: str, seconds: int) -> No
     port = cfg.port_range[0]
     game = GameProcess(Path(cfg.blr_exe), port, launch_url(spec), cfg.args, cfg.tick_rate,
                        cfg.data_dir / "layout.json", bot_difficulty=spec.bot_difficulty)
+    game.killer_aim = cfg.killcam_aim
     started = time.time()
     try:
         game.boot(cfg.boot_timeout)
@@ -72,6 +73,7 @@ def _probe_all(cfg: config_mod.Config, args) -> None:
         spec = ServerSpec(name="probe", map=info.package, mode=args.mode, bots=4)
         game = GameProcess(exe, port, launch_url(spec), cfg.args, cfg.tick_rate, cfg.data_dir / "layout.json",
                            bot_difficulty=spec.bot_difficulty)
+        game.killer_aim = cfg.killcam_aim
         started = time.time()
         try:
             game.boot(args.timeout)

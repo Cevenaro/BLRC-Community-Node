@@ -753,6 +753,7 @@ class Supervisor:
                 logger.warning(f"{spec.name}: older game runtime, using stock bots")
                 game = self.game_factory(*args)
             slot.requested_bot_difficulty = spec.bot_difficulty
+            game.killer_aim = self.cfg.killcam_aim
             # Players get exactly the approved maps of a server. A map that is not approved is played with the copy in the
             # player's own game, which loads every folder. So the server does that too, or the map numbers differ.
             names = [*spec.maps, spec.map]

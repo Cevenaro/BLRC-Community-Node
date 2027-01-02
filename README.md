@@ -212,6 +212,7 @@ as `v1.13`) publishes it.
 - **`min_players`:** Human players required in `FoxIntermission` before the match countdown begins (`1` allows solo start; `0` uses the stock default of `2`).
 - **Mutators:** set per lobby, or per match in a playlist, in **Web Panel -> Game servers -> Customise** (gravity, jump, sprint, health, headshots only, forced or disabled weapons, gear, and depot items).
 - **Bot tuning:** `bot_difficulty` is `stock`, `easy`, `normal`, `hard`, or `veteran`. Fine tuning is in `data/bots.toml`, written on the first start with bots.
+- **Killcam:** After a death, a server sends players with the killcam mod where the killer looked in the last seconds, so that they see what the killer saw. Only the player who died gets it, and only when the mod asks for it. All other players and games notice nothing. `killcam_aim = false` under `[game]` in `config.toml` turns it off (restart the node).
 - **NAT traversal (optional, off by default):** `[nat] enabled = true` lets players join without port forwarding. The BLRC Launcher has a switch for it. Players need the launcher open, and the Main Server has to support it. Each player is connected directly (ICE, with [libjuice](https://github.com/paullouisageneau/libjuice) 1.7.6, MPL-2.0, `native/juice.dll`), so a few strict routers and mobile networks can't connect. `stun.cloudflare.com` is asked for this PC's public address.
 - **Rebuilding the Web Panel UI (Optional):** Pre-built assets are already in `blr_node/panel/dist/`. To rebuild after editing `ui/src/`:
   ```bash
