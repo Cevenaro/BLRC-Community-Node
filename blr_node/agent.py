@@ -19,7 +19,6 @@ from .ping import serve as serve_ping
 from .release import RELEASE
 from .shim import Shim
 from .supervisor import Supervisor
-from .turn import TurnServer
 
 logger = log.get("Node")
 RESTART_EXIT_CODE = 75
@@ -82,9 +81,6 @@ async def run(cfg: Config, stop_on_stdin: bool = False) -> None:
         await shim.start()
     logger.info(f"game servers read player data from {'the local shim (join tickets)' if shim else 'a Main Server address'}")
     ping = await serve_ping()
-    turn = TurnServer(cfg)
-    await turn.start()
-    link.turn = turn
     panel = Panel(cfg, supervisor, link)
     await panel.start()
     await link.maps.prepare()
@@ -110,7 +106,6 @@ async def run(cfg: Config, stop_on_stdin: bool = False) -> None:
         if ping is not None:
             ping.close()
         await link.nat.stop()
-        await turn.stop()
         await panel.stop()
         if shim:
             await shim.stop()

@@ -116,13 +116,7 @@ class PanelAuth(unittest.IsolatedAsyncioTestCase):
                 toml_text = (root / "config.toml").read_text(encoding="utf-8")
                 self.assertIn("remote_control = true", toml_text)
                 self.assertIn('name = "com-node-1"', toml_text)
-                self.assertFalse(settings["turn"]["enabled"])
-
-                status, _, settings = await asyncio.to_thread(
-                    _call, base, "PUT", "/api/settings", {"turn_enabled": True}, cookie)
-                self.assertEqual(status, 200, settings)
-                self.assertTrue(settings["turn"]["enabled"])
-                self.assertIn("enabled = true", (root / "config.toml").read_text(encoding="utf-8"))
+                self.assertNotIn("turn", settings)
 
                 with mock.patch("blr_node.nat.library"):
                     status, _, settings = await asyncio.to_thread(

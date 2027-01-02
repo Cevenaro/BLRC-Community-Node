@@ -320,16 +320,6 @@ class Config:
     remote_control: bool | None = None
     disable_remote_control: bool = False
     auto_onboard: bool = True           # automatically submit /node/join when this node's key is not yet approved
-    # STUN/TURN beside the dedicated game servers. Off until the node opts in. The listen port and the relay
-    # range must not be the game ports (7777-7790) or the browser ping (8999).
-    turn_enabled: bool = False
-    turn_bind: str = "0.0.0.0"
-    turn_port: int = 3478
-    turn_relay_begin: int = 49152
-    turn_relay_end: int = 49216
-    turn_max_allocations: int = 32
-    turn_max_peers: int = 8
-    turn_advertised: dict = field(default_factory=dict)
     # Players connect through their launcher instead of an open port (nat.py). Off: the ports have to be forwarded.
     nat_enabled: bool = False
     tier: str = "community"
@@ -430,12 +420,6 @@ def save_nat(cfg: Config, enabled: bool) -> None:
     set_toml_key(cfg.path, "nat", "enabled", "true" if enabled else "false")
 
 
-def save_turn(cfg: Config, enabled: bool) -> None:
-    """Persist the player-match relay switch. The listen and relay ports stay at their current values."""
-    cfg.turn_enabled = bool(enabled)
-    set_toml_key(cfg.path, "turn", "enabled", "true" if enabled else "false")
-
-
 def save_node_settings(cfg: Config, *, name: str | None = None, region: str | None = None,
                        public_host: str | None = None, max_servers: int | None = None,
                        boot_concurrency: int | None = None, port_range: tuple[int, int] | None = None) -> None:
@@ -534,14 +518,6 @@ def load(path: str | Path) -> Config:
     cfg.ticket_ttl = float(shim.get("ticket_ttl", cfg.ticket_ttl))
     cfg.ticket_timeout = float(shim.get("ticket_timeout", cfg.ticket_timeout))
     cfg.nat_enabled = raw.get("nat", {}).get("enabled") is True
-    turn = raw.get("turn", {})
-    cfg.turn_enabled = bool(turn.get("enabled", cfg.turn_enabled))
-    cfg.turn_bind = str(turn.get("bind", cfg.turn_bind) or cfg.turn_bind)
-    cfg.turn_port = int(turn.get("port", cfg.turn_port))
-    cfg.turn_relay_begin = int(turn.get("relay_begin", cfg.turn_relay_begin))
-    cfg.turn_relay_end = int(turn.get("relay_end", cfg.turn_relay_end))
-    cfg.turn_max_allocations = max(1, int(turn.get("max_allocations", cfg.turn_max_allocations)))
-    cfg.turn_max_peers = max(1, int(turn.get("max_peers", cfg.turn_max_peers)))
     panel = raw.get("panel", {})
     cfg.panel_host = str(panel.get("host", cfg.panel_host))
     try:

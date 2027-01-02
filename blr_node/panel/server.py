@@ -351,28 +351,6 @@ class Panel:
             await asyncio.to_thread(library.rescan)
         return {**catalog_payload(), "problems": list(library.problems) if library is not None else []}
 
-    def _turn_status(self) -> dict:
-        turn = getattr(self.link, "turn", None)
-        if turn is not None and hasattr(turn, "describe"):
-            return turn.describe()
-        return {"enabled": bool(self.cfg.turn_enabled), "running": False,
-                "port": int(self.cfg.turn_port), "relay_begin": self.cfg.turn_relay_begin,
-                "relay_end": self.cfg.turn_relay_end, "public_host": self.cfg.public_host or "",
-                "error": ""}
-
-    async def _apply_turn(self, enabled: bool) -> None:
-        config_mod.save_turn(self.cfg, enabled)
-        turn = getattr(self.link, "turn", None)
-        if turn is None:
-            return
-        if enabled:
-            await turn.start()
-        else:
-            await turn.stop()
-        advertise = getattr(self.link, "advertise_turn", None)
-        if advertise is not None:
-            await advertise()
-
     def _settings(self) -> dict:
         enabled = self.cfg.remote_control_enabled()
         low, high = self.cfg.port_range
@@ -386,7 +364,6 @@ class Panel:
                 "tier": getattr(self.cfg, "tier", "community"),
                 "remote_control": enabled,
                 "disable_remote_control": not enabled,
-                "turn": self._turn_status(),
                 "nat": self._nat()}
 
     async def _save_settings(self, req: dict) -> dict:
@@ -433,8 +410,6 @@ class Panel:
                 await self.link.set_nat(body["nat_enabled"])
             except ValueError as ex:
                 raise HttpError(400, str(ex)) from ex
-        if "turn_enabled" in body:
-            await self._apply_turn(bool(body.get("turn_enabled")))
         ws = getattr(self.link, "_ws", None)
         if ws is not None and self.supervisor is not None:
             with contextlib.suppress(Exception):

@@ -58,9 +58,6 @@ boot_timeout = 180
 data_source = "shim"
 poll = 2.0
 
-[turn]
-enabled = false
-
 [panel]                         # this PC only
 host = "127.0.0.1"
 port = {port}
