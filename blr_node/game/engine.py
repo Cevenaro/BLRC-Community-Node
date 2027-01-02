@@ -88,6 +88,8 @@ DATA_CAPACITY = BLOCK_SIZE - JOB_DATA   # 0xE800 bytes of job data before the en
 # engine jobs.
 BOT_ENABLED, BOT_TICK, BOT_STATE = 0x10, BLOCK_SIZE, 2 * BLOCK_SIZE
 BOT_LOG, BOT_END = 4 * BLOCK_SIZE, 5 * BLOCK_SIZE
+# The job of killer_aim.py, which has its own pages: its address, 0 while there is none, and the address of its state.
+AIM_JOB, AIM_STATE = 0x14, 0x18
 
 
 def _p(v: int) -> bytes:
@@ -155,7 +157,8 @@ class Engine:
     @staticmethod
     def _cave(b: int, bots: bool = False) -> bytes:
         """Runs at every GEngine->Tick with ecx = GEngine and the DeltaSeconds argument on the stack:
-        frame limiter (timeGetTime/Sleep to PERIOD_MS), then the mailbox job, then a jump to the real Tick."""
+        frame limiter (timeGetTime/Sleep to PERIOD_MS), then the mailbox job, the jobs of the bots and of the killers' aim,
+        then a jump to the real Tick."""
         limiter = (
             b"\xa1" + _p(b + PERIOD_MS) + b"\x85\xc0\x74\x2e"           # mov eax,[period]; test; jz +46
             + b"\x51\xff\x15" + _p(IAT_TIMEGETTIME)                      # push ecx; call [timeGetTime]
@@ -177,7 +180,10 @@ class Engine:
                     + b"\xb8" + _p(b + BOT_TICK) + b"\xff\xd0"           # BetterBotsTick(state)
                     + b"\x83\xc4\x04\x61")                               # pop arg; popad
             ai = b"\x83\x3d" + _p(b + BOT_ENABLED) + b"\x00\x74" + bytes([len(tick)]) + tick
-        return limiter + job + ai + tail
+        aim = (b"\xa1" + _p(b + AIM_JOB) + b"\x85\xc0\x74\x0d"          # mov eax,[aim_job]; test; jz +13
+               + b"\x60\xff\x35" + _p(b + AIM_STATE)                    # pushad; push [aim_state]
+               + b"\xff\xd0\x83\xc4\x04\x61")                           # call eax; pop arg; popad
+        return limiter + job + ai + aim + tail
 
     # state
     def ticks(self) -> int:
