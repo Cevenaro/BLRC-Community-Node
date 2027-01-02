@@ -576,6 +576,26 @@ static void death_by_a_bot(int better) {
     for (i = 0; i < 15; i++) {
         check(fabs(texts[0].yaw[i] - 32768.0) < 2000.0 || fabs(texts[0].yaw[i] + 32768.0) < 2000.0, "it turns the short way");
     }
+    for (i = 0; i < 2; i++) {              /* beside its way, and nearly on it. It fires only at the end */
+        int k;
+        start("a bot that walks and has a target", 1, 1);
+        a = &players[0];
+        b = &players[1];
+        b->still = a->still = 1;
+        place(b, 0.0f, 0.0f, 1300.0f);
+        place(a, 2000.0f, i ? 350.0f : 1500.0f, 512.0f);
+        AT(void*, b->pc, 0x400) = a->pawn;
+        request(a, L"K1");
+        run(2.0);
+        b->pawn[0x207]++;
+        run(0.3);
+        die(a, b);
+        run(0.5);
+        for (k = 12; k < texts[0].samples - 5; k++) { /* backwards from the death, 33 ms each, without the turn at the start */
+            check(texts[0].yaw[k] == 0 && fabs(texts[0].pitch[k] + (i ? 4162.0 : 0.0)) < 20.0, "it looks where it walks");
+        }
+        check(fabs(texts[0].yaw[0] - (i ? 1807.0 : 6713.0)) < 20.0 && texts[0].pitch[0] < -3000, "and at the player when it fires");
+    }
     start("a death by somebody else", 1, 1);
     AT(void*, players[1].pc, 0) = own_table;
     AT(void*, players[1].pc, 0x34) = world;

@@ -299,11 +299,8 @@ static void AimWatchBot(AimSeat* seat, void* bot, void* pawn, float now, float d
         }
         ((Rotation)AIM_ROTATION_OF)(line, 0, turn);
         off = (float)(short)(Aim16)(turn[1] - body);
-        want[0] = want[1] = 0.0f;
-        if (fires || AimAbs(off) < 10923.0f) {
-            want[0] = fires ? off : AimClamp(off, -2731.0f, 2731.0f);
-            want[1] = AimClamp((float)(short)(Aim16)turn[0], -13653.0f, 13653.0f);
-        }
+        want[0] = fires ? off : 0.0f;      /* a bot only turns from its way to the target to shoot */
+        want[1] = fires || AimAbs(off) < 2731.0f ? AimClamp((float)(short)(Aim16)turn[0], -13653.0f, 13653.0f) : 0.0f;
     }
     for (i = 0; i < 2; i++) {
         float most = 32768.0f * dt;        /* 180 degrees a second, and the short way around */
