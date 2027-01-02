@@ -67,6 +67,9 @@ class Slot:
     epoch: int = 0
     stopping: bool = False                    # stop() has begun: no new boot, poll or restart may touch this slot
     stopper: asyncio.Future | None = None     # the one run of Supervisor._stop_slot
+    held: bool = False                        # stopped only to come back: keeps its place and port, see bring_back()
+    returning: asyncio.Task | None = None     # the one run of Supervisor._bring_back
+    deleted: bool = False                     # no longer saved, and only listed until its process has ended
     # Health (F17). Times are time.monotonic(). One poll task per slot runs at a time (`poll_task`), independent of
     # the other slots, so a slow or hung server cannot delay the rest.
     poll_task: asyncio.Task | None = None
@@ -192,6 +195,8 @@ class Supervisor:
         self.started = time.time()
         self.game_factory = GameProcess   # tests substitute a fake process
         self._background: set[asyncio.Task] = set()
+        self.files_ready = asyncio.Event()   # cleared while DLC files are replaced: no game process starts then
+        self.files_ready.set()
         limit = int(getattr(cfg, "boot_concurrency", 0) or 0)
         self._boot_gate = asyncio.Semaphore(limit) if limit > 0 else None
 
@@ -254,7 +259,7 @@ class Supervisor:
 
     def waiting(self) -> list[ServerSpec]:
         """Saved servers without a slot: the node was full, or an operator stopped them."""
-        names = {slot.spec.name for slot in self.slots.values()}
+        names = {slot.spec.name for slot in self.slots.values() if not slot.deleted}
         return [s for s in self.cfg.servers if s.name not in names]
 
     def forget_waiting(self, name: str) -> bool:
@@ -262,7 +267,8 @@ class Supervisor:
         spec = next((s for s in self.waiting() if s.name == name), None)
         if spec is None:
             return False
-        self._forget(spec)
+        self.cfg.servers = [s for s in self.cfg.servers if s is not spec]
+        config_mod.save_servers(self.cfg)
         logger.info(f"{name}: deleted from the panel")
         return True
 
@@ -273,6 +279,8 @@ class Supervisor:
 
     @staticmethod
     def _validate_spec(spec: ServerSpec) -> None:
+        if not spec.name.strip():
+            raise ValueError("a server needs a name")
         unknown = [name for name in spec.maps if find_map(name) is None]
         unknown += [name for name in spec.modes if find_mode(name) is None]
         if unknown:
@@ -341,7 +349,6 @@ class Supervisor:
         if not self._preset_only(slot, new_spec):
             slot.last_steer = ""
             slot.steered_round = False
-            new_spec.port = slot.port
             loaded, now = self._mode_is_loaded(slot, new_spec), slot.mutators_now()
             slot.carried = slot.coming() if loaded else None
             if slot.matches_started and self._starts_over(slot, new_spec):
@@ -367,110 +374,81 @@ class Supervisor:
             else:
                 spec.start_playlist()
 
-    async def set_servers(self, raw: list[dict]) -> dict:
-        """Local node panel CRUD: replaces the persistent server list. Steerable edits apply live without dropping
-        matches; launch-URL or port edits restart only that slot; removed slots stop; added slots start."""
-        by_port = {slot.port: slot for slot in self.slots.values() if slot.spec.persistent}
-        by_name = {slot.spec.name: slot for slot in self.slots.values() if slot.spec.persistent}
-        saved = {s.name: s for s in self.cfg.servers}
-        matched: dict[str, Slot] = {}
-        claimed: set[str] = set()
-        specs = []
-        for row in raw:
-            name = str(row.get("name", ServerSpec.name))
-            slot = by_name.get(name) or by_port.get(int(row.get("port") or 0))
-            if slot and slot.key in claimed:
-                slot = None
-            old = slot.spec if slot else saved.get(name)
-            if old:
-                # Older panel builds omit the preset. A preset-only edit must not reset launch options.
-                if row.keys() <= {"name", "port", "bot_difficulty", "bots"}:
-                    row = {**asdict(old), **row}
-                else:
-                    row = {"bot_difficulty": old.bot_difficulty, "bots": old.bots, "mutators": old.mutators,
-                           **self._merge_playlist(old, row)}
-            spec = ServerSpec.from_dict(row, persistent=True)
-            self._place(spec, old)
-            specs.append(spec)
-            if slot:
-                matched[spec.name] = slot
-                claimed.add(slot.key)
-        names = [s.name for s in specs]
-        if len(set(names)) != len(names):
-            raise ValueError("server names must be unique")
-        # A list that is already over the limit (the limit was lowered) can still be edited or shortened, not extended.
-        if len(specs) > max(self.cfg.max_servers, len(self.cfg.servers)):
+    @classmethod
+    def _merged(cls, old: ServerSpec, raw: dict) -> dict:
+        return {**asdict(old), "shuffle": False, "match_mutators": [], **cls._merge_playlist(old, raw)}
+
+    async def save_server(self, name: str, raw: dict) -> dict:
+        """The editor of the local panel: changes the saved server `name` by the settings in `raw`, or adds a new one when
+        `name` is empty. No other server is touched."""
+        slot = next((s for s in self.slots.values()
+                     if s.spec.persistent and s.spec.name == name and not s.deleted), None) if name else None
+        if slot:
+            res = await self.configure_server(slot.key, raw, allow_port=True, wait=False)
+            return {"result": "restarted" if res["restarted"] else "updated" if res["updated"] else "unchanged"}
+        old = next((s for s in self.cfg.servers if s.name == name), None) if name else None
+        if name and old is None:
+            raise ValueError(f"{name} does not exist any more")
+        if old is None and len(self.cfg.servers) >= self.cfg.max_servers:
             raise ValueError(f"this node runs at most {self.cfg.max_servers} servers and has {len(self.cfg.servers)} "
                              "set up; raise Max servers in Settings or delete a server first")
-        for spec in specs:
-            self._validate_spec(spec)
-        self.cfg.servers = specs
+        spec = ServerSpec.from_dict(self._merged(old, raw) if old else raw, persistent=True)
+        self._place(spec, old)
+        if any(s.name == spec.name for s in self.cfg.servers if s is not old):
+            raise ValueError(f"a server named '{spec.name}' already exists")
+        self._validate_spec(spec)
+        if spec.port and raw.get("port") and spec.port in self._ports():
+            raise ValueError(f"port {spec.port} is in use")
+        self.cfg.servers = [spec if s is old else s for s in self.cfg.servers] if old else [*self.cfg.servers, spec]
         config_mod.save_servers(self.cfg)
-        for slot in list(self.slots.values()):
-            if slot.spec.persistent and slot.key not in claimed:
-                await self.stop(slot.key, "removed from server list")
-        restarted, updated, started = [], [], []
-        for spec in specs:
-            slot = matched.get(spec.name)
-            if slot is None:
-                continue
-            if asdict(spec) == asdict(slot.spec):
-                continue
-            if self._can_hot_steer(slot, spec):
-                self._apply_hot_spec(slot, spec)
-                updated.append(spec.name)
-                logger.info(f"{spec.name}: updated rotation/intermission settings live (no restart)")
-            else:
-                spec.port = spec.port or slot.port
-                await self.stop(slot.key, "server launch options changed")
-                restarted.append(spec.name)
-        missing = [spec for spec in specs if not any(s.spec.name == spec.name for s in self.slots.values())]
-        waiting = []
-        # Restarted servers go first, so that one over the limit cannot take their place.
-        for spec in sorted(missing, key=lambda s: s.name not in restarted):
-            if spec.name in restarted:
-                await self.start(spec, wait=False, replacing=True)
-            elif len(self.slots) >= self.cfg.max_servers:
-                waiting.append(spec.name)
-            else:
-                await self.start(spec, wait=False)
-                started.append(spec.name)
-        if waiting:
-            logger.warning(f"not started, the node is full ({self.cfg.max_servers} servers): {', '.join(waiting)}")
-        return {"servers": [asdict(s) for s in self.cfg.servers], "started": started,
-                "restarted": restarted, "updated": updated, "waiting": waiting}
+        if len(self.slots) >= self.cfg.max_servers:
+            return {"result": "waiting"}
+        await self._start_saved(spec)
+        return {"result": "started"}
 
-    async def configure_server(self, key: str, raw: dict, *, allow_rename: bool = True) -> dict:
+    async def _start_saved(self, spec: ServerSpec) -> None:
+        if spec.port in self._ports():
+            logger.warning(f"{spec.name}: port {spec.port} is in use by another server, taking a free one")
+            spec.port = 0
+            config_mod.save_servers(self.cfg)
+        await self.start(spec, wait=False)
+
+    def _slot(self, key: str) -> Slot:
+        slot = self.slots.get(str(key))
+        if slot is None or slot.deleted:
+            raise ValueError("no such server")
+        return slot
+
+    async def configure_server(self, key: str, raw: dict, *, allow_rename: bool = True, allow_port: bool = False,
+                               wait: bool = True) -> dict:
         """Updates one existing server slot in place (or restarts that same slot if launch options changed). Never
         creates or deletes instances — safe for bounded Main Server remote control."""
-        slot = self.slots.get(str(key))
-        if slot is None:
-            raise ValueError("no such server")
-        raw = self._merge_playlist(slot.spec, raw or {})
-        merged = {**asdict(slot.spec), "shuffle": False, "match_mutators": [], **raw}
-        # Remote control cannot rebind ports or turn persistent off.
-        merged["port"] = slot.port
+        slot = self._slot(key)
+        raw = raw or {}
+        merged = self._merged(slot.spec, raw)
+        # Remote control cannot rebind ports or turn persistent off. 0 stays 0: the server keeps the port it has now.
+        port = int(raw["port"] or 0) if allow_port and "port" in raw else slot.spec.port
+        if port and port in self._ports(slot):
+            raise ValueError(f"port {port} is in use")
         if not allow_rename:
             merged["name"] = slot.spec.name
         new_spec = ServerSpec.from_dict(merged, persistent=slot.spec.persistent)
         self._place(new_spec, slot.spec)
-        new_spec.port = slot.port
+        new_spec.port = port
         if new_spec.name != slot.spec.name and any(
             s.name == new_spec.name for s in self.cfg.servers if s.name != slot.spec.name
         ):
             raise ValueError(f"a server named '{new_spec.name}' already exists")
         self._validate_spec(new_spec)
         if self._preset_only(slot, new_spec):
-            # Do not pin an automatically assigned port or touch an unchanged sibling in a bulk order.
-            new_spec.port = slot.spec.port
-            if new_spec.bot_difficulty == slot.spec.bot_difficulty:
+            # Do not touch an unchanged sibling in a bulk order.
+            if (new_spec.bot_difficulty, new_spec.port) == (slot.spec.bot_difficulty, slot.spec.port):
                 return {"key": slot.key, "port": slot.port, "restarted": False, "updated": False,
                         "server": slot.describe()}
         old_name = slot.spec.name
         hot = self._can_hot_steer(slot, new_spec)
         if slot.spec.persistent:
-            self.cfg.servers = [new_spec if (s.name == old_name or (s.port and s.port == slot.port)) else s
-                                for s in self.cfg.servers]
+            self.cfg.servers = [new_spec if s.name == old_name else s for s in self.cfg.servers]
             config_mod.save_servers(self.cfg)
         if hot:
             self._apply_hot_spec(slot, new_spec)
@@ -478,7 +456,7 @@ class Supervisor:
             return {"key": slot.key, "port": slot.port, "restarted": False, "updated": True,
                     "server": slot.describe()}
         slot.spec = new_spec
-        restarted_slot = await self.restart(slot.key)
+        restarted_slot = await self.restart(slot.key, wait)
         return {"key": restarted_slot.key, "port": restarted_slot.port, "restarted": True, "updated": False,
                 "server": restarted_slot.describe()}
 
@@ -509,14 +487,34 @@ class Supervisor:
         restarted_slot = await self.restart(slot.key)
         return {"key": restarted_slot.key, "port": restarted_slot.port, "mode": "restarted", "restarted": True}
 
-    async def restart(self, key: str) -> Slot:
-        slot = self.slots.get(key)
-        if slot is None:
-            raise ValueError("no such server")
-        spec = slot.spec
-        spec.port = slot.port
-        await self.stop(key, "restarted by order")
-        return await self.start(spec, replacing=True)
+    async def restart(self, key: str, wait: bool = True) -> Slot:
+        """The server keeps its place and port meanwhile, and starts with the settings it has by then."""
+        slot = self._slot(key)
+        if slot.held:
+            return slot     # already on its way back
+        slot.held = True
+        self._begin_stop(slot, "restarted by order")
+        return await self.bring_back(slot, wait)
+
+    async def bring_back(self, slot: Slot, wait: bool = True) -> Slot:
+        """Starts a server that was stopped with `hold`, once, also when the caller is cancelled meanwhile."""
+        if slot.returning is None or slot.returning.done() and slot.returning.exception():
+            slot.returning = self._in_background(self._bring_back(slot))
+        new = await asyncio.shield(slot.returning)
+        if wait:
+            await self._booted(new)
+        return new
+
+    async def _bring_back(self, slot: Slot) -> Slot:
+        try:
+            await asyncio.shield(slot.stopper)
+        except Exception:
+            slot.held = False
+            raise
+        if not slot.held or self.slots.get(slot.key) is not slot:
+            raise ValueError(f"{slot.spec.name} was stopped while it restarted")
+        del self.slots[slot.key]    # start() takes the place again before anything else can run
+        return await self.start(slot.spec, wait=False, replacing=slot)
 
     def tail_log(self, lines: int = 200) -> list[str]:
         path = self.cfg.log_dir / "node.log"
@@ -529,14 +527,20 @@ class Supervisor:
             data = f.read().decode("utf-8", "replace")
         return data.splitlines()[-max(1, min(lines, 2000)):]
 
+    def _ports(self, but: Slot | None = None) -> set[int]:
+        """In use, or about to be: a server that restarts for a new port holds both."""
+        return {port for s in self.slots.values() if s is not but for port in (s.port, s.spec.port) if port}
+
     def _free_port(self, wanted: int) -> int:
-        used = {s.port for s in self.slots.values()}
+        used = self._ports()
         if wanted:
             if wanted in used:
                 raise ValueError(f"port {wanted} is in use")
             return wanted
         low, high = self.cfg.port_range
-        port = next((p for p in range(low, high + 1) if p not in used), 0)
+        free = [p for p in range(low, high + 1) if p not in used]
+        saved = {s.port for s in self.cfg.servers}
+        port = next((p for p in free if p not in saved), free[0] if free else 0)
         if not port:
             raise ValueError("no free port in port_range")
         return port
@@ -575,9 +579,9 @@ class Supervisor:
     async def run(self) -> None:
         await self._purge_crashlogs()
         last_purge = time.monotonic()
-        for spec in self.cfg.servers:
+        for spec in self.waiting():     # the panel can have started some already
             try:
-                await self.start(spec, wait=False)
+                await self._start_saved(spec)
             except ValueError as ex:
                 logger.error(f"{spec.name}: {ex}")
         while not self._stopping:
@@ -591,6 +595,12 @@ class Supervisor:
                 except Exception:   # supervision of one slot must never end the loop (gather would stop the node)
                     logger.exception(f"{slot.spec.name}: supervision error")
 
+    def _in_background(self, work) -> asyncio.Task:
+        task = asyncio.create_task(work)
+        self._background.add(task)   # keep a reference: a task nobody holds can be garbage-collected mid-run
+        task.add_done_callback(self._background.discard)
+        return task
+
     def _supervise(self, slot: Slot) -> None:
         """Called every `poll` seconds for every slot; never blocks. Each running slot gets its own poll task (at most
         one at a time), so a slot stuck in a 30 s relisten or a 120 s `open` does not delay the others. A poll that
@@ -601,9 +611,7 @@ class Supervisor:
         if slot.loads_all_maps and not slot.snapshot.humans and not custom_maps.unapproved(slot._map_names()):
             logger.info(f"{slot.spec.name}: its maps are approved now, restarting to list it")
             slot.loads_all_maps = False     # once
-            task = asyncio.create_task(self.restart(slot.key))
-            self._background.add(task)
-            task.add_done_callback(self._background.discard)
+            self._in_background(self.restart(slot.key))
             return
         task = slot.poll_task
         if task is not None and not task.done():
@@ -683,31 +691,33 @@ class Supervisor:
                 logger.error(f"{slot.spec.name}: could not end the unresponsive process: {ex!r}")
                 slot.kill_reason = ""   # try again at the next deadline
 
-        task = asyncio.create_task(kill())
-        self._background.add(task)   # keep a reference: a task nobody holds can be garbage-collected mid-run
-        task.add_done_callback(self._background.discard)
+        self._in_background(kill())
 
-    async def start(self, spec: ServerSpec, wait: bool = True, replacing: bool = False) -> Slot:
+    async def start(self, spec: ServerSpec, wait: bool = True, replacing: Slot | None = None) -> Slot:
         """Boots a server; with wait, returns once it listens (raises if it fails to boot). `replacing`: it takes the
-        place of one that was just stopped, so a lowered max_servers does not refuse it."""
-        if not replacing and len(self.slots) >= self.cfg.max_servers:
+        place and port of one that was just stopped, so a lowered max_servers does not refuse it."""
+        if replacing is None and len(self.slots) >= self.cfg.max_servers:
             raise ValueError(f"node is full ({self.cfg.max_servers} servers)")
         launch_url(spec)  # validates map and mode
-        port = self._free_port(spec.port)
+        port = self._free_port(spec.port or (replacing.port if replacing else 0))
         slot = Slot(key=str(port), spec=spec, port=port)
         self.slots[slot.key] = slot
         self._remember(spec)
         slot.task = asyncio.create_task(self._boot(slot))
         if wait:
-            try:
-                await asyncio.shield(slot.task)
-            except asyncio.CancelledError:
-                if slot.stopping:   # the boot task was cancelled by stop(), not this caller
-                    raise ValueError(f"{spec.name} was stopped while starting") from None
-                raise
-            if slot.state != "running":
-                raise ValueError(f"{spec.name} failed to start")
+            await self._booted(slot)
         return slot
+
+    @staticmethod
+    async def _booted(slot: Slot) -> None:
+        try:
+            await asyncio.shield(slot.task)
+        except asyncio.CancelledError:
+            if slot.stopping:   # the boot task was cancelled by stop(), not this caller
+                raise ValueError(f"{slot.spec.name} was stopped while starting") from None
+            raise
+        if slot.state != "running":
+            raise ValueError(f"{slot.spec.name} failed to start")
 
     async def _boot_worker(self, game: GameProcess) -> None:
         """Runs `game.boot` in a thread and does not return until that thread is finished, also when this task is
@@ -730,6 +740,7 @@ class Supervisor:
 
     async def _boot(self, slot: Slot) -> None:
         while not self._stopping and not slot.stopping:
+            await self.files_ready.wait()
             spec = slot.spec
             slot.state = "starting" if not slot.crashes else "restarting"
             args = (Path(self.cfg.blr_exe), slot.port, launch_url(spec), self.cfg.args,
@@ -804,16 +815,27 @@ class Supervisor:
         logger.info(f"{slot.spec.name}: restarting in {delay}s")
         await asyncio.sleep(delay)
 
-    async def stop(self, key: str, reason: str = "stopped", forget: bool = False) -> bool:
+    async def stop(self, key: str, reason: str = "stopped", forget: bool = False, hold: bool = False) -> bool:
         """`forget`: also drop a persistent server from data/servers.json (an operator stopped it for good).
+        `hold`: it keeps its place and port until bring_back(). A later stop without it ends that.
 
         The slot (and so its port and its place under max_servers) is released only after the boot task has unwound,
         its worker thread has finished and the process is terminated. Concurrent stops of one slot share one run."""
         slot = self.slots.get(key)
         if slot is None:
             return False
-        if forget:
+        if forget and not slot.deleted:     # by now there can be a new server with this name
+            slot.deleted = True
             self._forget(slot.spec)
+        # Not a server that an operator deleted, or is stopping for good right now.
+        slot.held = hold and not slot.deleted and (slot.held or not slot.stopping or slot.state == "stuck")
+        self._begin_stop(slot, reason)
+        await asyncio.shield(slot.stopper)
+        if not slot.held and self.slots.get(key) is slot:   # it was held when the process ended
+            del self.slots[key]
+        return True
+
+    def _begin_stop(self, slot: Slot, reason: str) -> None:
         if slot.stopper is not None and slot.stopper.done() and (slot.stopper.cancelled()
                                                                     or slot.stopper.exception() is not None):
             slot.stopper = None   # the last attempt failed (the process would not die): this call tries again
@@ -821,8 +843,6 @@ class Supervisor:
             slot.stopping = True
             slot.state = "stopping"
             slot.stopper = asyncio.ensure_future(self._stop_slot(slot, reason))
-        await asyncio.shield(slot.stopper)
-        return True
 
     async def _stop_slot(self, slot: Slot, reason: str) -> None:
         combat_task = slot.combat_task
@@ -851,7 +871,8 @@ class Supervisor:
                             slot.state = "stuck"
                             raise
                         await asyncio.sleep(1)
-        self.slots.pop(slot.key, None)
+        if not slot.held:
+            self.slots.pop(slot.key, None)
         logger.info(f"{slot.spec.name}: {reason}")
         await self.emit({"type": "server_stopped", "key": slot.key, "reason": reason})
 
@@ -1089,7 +1110,7 @@ class Supervisor:
                     slot.held_mutators = carried[2]
                 elif slot.matches_started > 0 and not slot.entry_pending:
                     spec.advance()
-                    if spec.persistent:
+                    if spec.persistent and not slot.deleted:
                         self.cfg.servers = [spec if s.name == spec.name else s for s in self.cfg.servers]
                         config_mod.save_servers(self.cfg)
                     logger.info(f"{spec.name}: rotation now {spec.map} {spec.mode}")

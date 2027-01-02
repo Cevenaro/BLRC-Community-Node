@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  FastForward, Gamepad2, Plus, RotateCcw, SlidersHorizontal, Square, Trash2, UserX,
+  FastForward, Gamepad2, Play, Plus, RotateCcw, SlidersHorizontal, Square, Trash2, UserX,
 } from 'lucide-react';
 import { api, errMsg } from '../api';
 import { useApi } from '../hooks';
@@ -8,7 +8,7 @@ import {
   Banner, Button, Card, Field, Input, Modal, PageHeader, Pill, Spinner, StatePill, Table, fmtBytes, fmtDuration,
 } from '../components/ui';
 import RotationBuilder, { normalizeRotationSpec } from '../components/RotationBuilder';
-import { BotFields, BotHint, BotStatus, difficultyOnly, validBotSettings } from '../components/BotSettings';
+import { BotFields, BotHint, BotStatus, validBotSettings } from '../components/BotSettings';
 import MutatorSettings, { LobbyColumns, MutatorBadges, RawLobbyJson } from '../components/MutatorSettings';
 
 const BLANK_SERVER = {
@@ -41,6 +41,23 @@ function prepared(form, catalog) {
     name: (norm.name || '').trim(),
     min_players: Math.max(0, Number(norm.min_players || 0)),
   };
+}
+
+// Settings that only make sense together: the playlist, and where it is now.
+const ROTATION = ['map', 'mode', 'maps', 'modes', 'map_index', 'mode_index', 'repeat_maps', 'repeat_modes', 'playlist',
+  'match_mutators', 'shuffle'];
+
+// Only what was edited. The rotation of a running server moves on while the editor is open.
+function changes(next, initial, catalog) {
+  const before = prepared(initial, catalog);
+  const differs = (k, a, b) => JSON.stringify(a[k]) !== JSON.stringify(b[k]);
+  const edited = Object.keys(next).filter((k) => differs(k, next, before));
+  const known = (catalog.map_catalog || catalog.maps).flatMap((m) => [m.package || m, m.name]);
+  // Also when the editor left out a saved map that does not exist any more.
+  const rotation = edited.some((k) => k === 'mods' || ROTATION.includes(k))
+    || initial.maps.some((name) => !known.some((k) => k?.toLowerCase() === name.toLowerCase()));
+  const keys = rotation ? [...new Set([...edited, ...ROTATION])] : edited;
+  return Object.fromEntries(keys.map((k) => [k, next[k]]));
 }
 
 function FlowBadge({ row }) {
@@ -110,7 +127,6 @@ function ServerEditor({ live, activeDifficulty, creating, onClose, onSaved }) {
   const [maxServers, setMaxServers] = useState(16);
   const [form, setForm] = useState(null);
   const [initial, setInitial] = useState(null);
-  const savedDifficulty = initial?.bot_difficulty;
   const [busy, setBusy] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
   const [jsonDraft, setJsonDraft] = useState(false);
@@ -126,7 +142,7 @@ function ServerEditor({ live, activeDifficulty, creating, onClose, onSaved }) {
         setForm({ ...BLANK_SERVER, name: `Server ${servers.length + 1}`, bot_difficulty: 'hard' });
         return;
       }
-      const found = servers.find((s) => s.name === live.name || (s.port && s.port === live.port));
+      const found = servers.find((s) => s.name === live.name);
       const seed = found || {
         ...BLANK_SERVER,
         name: live.name,
@@ -164,38 +180,19 @@ function ServerEditor({ live, activeDifficulty, creating, onClose, onSaved }) {
     }
     setBusy(true);
     setMsg(null);
-    let servers;
-    const presetOnly = !creating && !!live.key && difficultyOnly(form, initial);
-    if (presetOnly) {
-      // Keep the roster, but never replay a stale rotation or launch options from another lobby.
-      servers = all.map(({ name }) => name === form.name
-        ? { name, bot_difficulty: form.bot_difficulty }
-        : { name });
-    } else if (creating) {
-      servers = [...(all || []), next];
-    } else {
-      const idx = (all || []).findIndex((s) => s.name === live.name || (s.port && s.port === live.port));
-      servers = idx >= 0
-        ? all.map((s, i) => (i === idx ? next : s))
-        : [...(all || []), next];
-    }
     try {
-      const res = await api.put('/rotation', presetOnly ? { servers, existing_only: true } : { servers });
-      const restarted = res.restarted || [];
-      const started = res.started || [];
-      const updated = res.updated || [];
-      let text = 'Saved.';
-      if (res.waiting?.includes(next.name)) {
-        text = `Saved. ${next.name} waits for a free place, this node is full.`;
-      } else if (started.includes(next.name)) {
-        text = `Started ${next.name} in persistent FoxEntry.`;
-      } else if (restarted.includes(next.name)) {
-        text = `Saved — restarting ${next.name} because launch URL options changed.`;
-      } else if (!creating && savedDifficulty !== next.bot_difficulty) {
-        text = 'Saved — bot difficulty changes take effect next match.';
-      } else if (updated.includes(next.name)) {
-        text = `Applied live to ${next.name} in FoxEntry (no restart needed).`;
-      }
+      const { result } = await api.put('/servers', creating
+        ? { server: next }
+        : { name: initial.name, server: changes(next, initial, catalog) });
+      const text = {
+        waiting: `Saved. ${next.name} waits for a free place, this node is full.`,
+        started: `Started ${next.name} in persistent FoxEntry.`,
+        restarted: `Saved — restarting ${next.name} because launch URL options changed.`,
+        updated: initial?.bot_difficulty !== next.bot_difficulty
+          ? 'Saved — bot difficulty changes take effect next match.'
+          : `Applied live to ${next.name} in FoxEntry (no restart needed).`,
+        unchanged: 'No changes to save.',
+      }[result];
       onSaved({ tone: 'green', text });
       onClose();
     } catch (e) {
@@ -212,7 +209,7 @@ function ServerEditor({ live, activeDifficulty, creating, onClose, onSaved }) {
       if (live?.key) {
         await api.del(`/servers/${live.key}`);
       } else {
-        await api.del(`/servers/waiting/${encodeURIComponent(live.name)}`);
+        await api.del(`/servers/waiting?name=${encodeURIComponent(live.name)}`);
       }
       onSaved({ tone: 'amber', text: `Deleted persistent server ${live.name}.` });
       onClose();
@@ -318,7 +315,7 @@ function ServerEditor({ live, activeDifficulty, creating, onClose, onSaved }) {
               <Input type="number" min={0} value={form.max_level || 0} onChange={(e) => set('max_level', Number(e.target.value))} />
             </Field>
           </div>
-          {!creating && savedDifficulty !== undefined && <BotStatus saved={savedDifficulty} active={activeDifficulty} />}
+          {!creating && initial?.bot_difficulty !== undefined && <BotStatus saved={initial?.bot_difficulty} active={activeDifficulty} />}
           {form.bot_difficulty !== undefined && <BotHint />}
         </LobbyColumns>
       )}
@@ -384,13 +381,27 @@ export default function Servers() {
     setBusy(`${name}:delete`);
     setMsg(null);
     try {
-      await api.del(`/servers/waiting/${encodeURIComponent(name)}`);
+      await api.del(`/servers/waiting?name=${encodeURIComponent(name)}`);
       setMsg({ tone: 'amber', text: `Deleted ${name}.` });
       await reload();
     } catch (e) {
       setMsg({ tone: 'red', text: errMsg(e) });
     } finally {
       setDeleteTarget(null);
+      setBusy('');
+    }
+  };
+
+  const startWaiting = async ({ name }) => {
+    setBusy(`${name}:start`);
+    setMsg(null);
+    try {
+      await api.put('/servers', { name, server: {} });
+      setMsg({ tone: 'sky', text: `${name} is starting.` });
+      await reload();
+    } catch (e) {
+      setMsg({ tone: 'red', text: errMsg(e) });
+    } finally {
       setBusy('');
     }
   };
@@ -419,6 +430,7 @@ export default function Servers() {
   if (loading && !data) return <Spinner />;
   if (!data) return <Banner tone="red">{error || 'Could not load game servers'}</Banner>;
 
+  const full = rows.length >= (data.max_servers || 99);
   const tagPrefix = data.tier === 'official' ? '[OFFICIAL]' : '[COMMUNITY]';
 
   return (
@@ -579,9 +591,9 @@ export default function Servers() {
       {waiting.length > 0 && (
         <Card title={`Not running (${waiting.length})`}>
           <p className="mb-3 text-xs text-slate-400">
-            {rows.length >= (data.max_servers || 99)
+            {full
               ? `This node runs at most ${data.max_servers} servers. Delete a server or raise Max servers in Settings to make room for these.`
-              : 'These servers start at the next save or node start. To start one now, open Customise and press Apply.'}
+              : 'These servers start with the next node start, or when you press Start.'}
           </p>
           <Table
             rows={waiting}
@@ -600,6 +612,12 @@ export default function Servers() {
                 render: (r) => (
                   <div className="flex flex-wrap justify-end gap-1.5">
                     <Button size="sm" icon={SlidersHorizontal} onClick={() => setEditing(r)}>Customise</Button>
+                    {!full && (
+                      <Button size="sm" variant="primary" icon={Play} disabled={!!busy} busy={busy === `${r.name}:start`}
+                        onClick={() => startWaiting(r)}>
+                        Start
+                      </Button>
+                    )}
                     <Button size="sm" variant="danger" icon={Trash2} disabled={!!busy} onClick={() => setDeleteTarget(r)}>
                       Delete
                     </Button>

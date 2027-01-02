@@ -9,11 +9,6 @@ const difficulties = new Map([
 ]);
 
 // Form updates are immutable, including RotationBuilder's map and mode arrays.
-export function difficultyOnly(form, initial) {
-  return initial && form.bot_difficulty !== initial.bot_difficulty
-    && Object.keys(form).every((k) => k === 'bot_difficulty' || form[k] === initial[k]);
-}
-
 export function validBotSettings({ bots, bot_difficulty }) {
   return Number.isInteger(bots) && bots >= 0 && bots <= 31
     && (bot_difficulty === undefined || difficulties.has(bot_difficulty));

@@ -9,8 +9,8 @@ import contextlib
 import json
 import mimetypes
 import time
+import urllib.parse
 from pathlib import Path
-from urllib.parse import unquote
 
 from .. import config as config_mod
 from .. import log
@@ -202,8 +202,8 @@ class Panel:
             return self._ok(self._servers())
         if path == "/api/rotation" and method == "GET":
             return self._ok(self._rotation())
-        if path == "/api/rotation" and method == "PUT":
-            return self._ok(await self._set_rotation(req))
+        if path == "/api/servers" and method == "PUT":
+            return self._ok(await self._save_server(req))
         if path == "/api/catalog" and method == "GET":
             return self._ok(await self._catalog())
         if path == "/api/settings" and method == "GET":
@@ -216,8 +216,8 @@ class Panel:
             return self._ok(self._onboarding_request(req))
         if path == "/api/onboarding/register" and method == "POST":
             return self._ok(await self._onboarding_register(req))
-        if path.startswith("/api/servers/waiting/") and method == "DELETE":
-            return self._ok(self._delete_waiting(unquote(path[len("/api/servers/waiting/"):])))
+        if path == "/api/servers/waiting" and method == "DELETE":
+            return self._ok(self._delete_waiting(urllib.parse.parse_qs(req["query"]).get("name", [""])[0]))
         if path.startswith("/api/servers/") and method == "DELETE":
             key = path[len("/api/servers/"):].strip("/")
             return self._ok(await self._delete_server(key))
@@ -502,28 +502,15 @@ class Panel:
     async def _onboarding_register(self, req: dict) -> dict:
         raise HttpError(400, "this node pairs with its key; there is no token to paste")
 
-    async def _set_rotation(self, req: dict) -> dict:
+    async def _save_server(self, req: dict) -> dict:
         if self.supervisor is None:
             raise HttpError(503, "node is not running servers")
         data = self._json(req)
-        servers = data.get("servers")
-        if not isinstance(servers, list):
-            raise HttpError(400, "servers must be a list")
-        if data.get("existing_only"):
-            # A sparse preset save is not a request to recreate, remove, or reorder slots.
-            names = [s.name for s in self.supervisor.cfg.servers]
-            slots = self.supervisor.slots.values()
-            live = {s.spec.name for s in slots if s.spec.persistent and not s.stopping}
-            # Servers over max_servers never got a slot, and a full node does not start them now either.
-            waiting = (set(names) - {s.spec.name for s in slots}
-                       if len(slots) >= self.cfg.max_servers else set())
-            if (not all(isinstance(row, dict) for row in servers)
-                    or [row.get("name") for row in servers] != names
-                    or set(names) - waiting != live
-                    or not any("bot_difficulty" in row for row in servers)):
-                raise HttpError(409, "The server list changed. Reopen the editor and try again.")
+        row = data.get("server")
+        if not isinstance(row, dict):
+            raise HttpError(400, "server must be an object")
         try:
-            return await self.supervisor.set_servers(servers)
+            return await self.supervisor.save_server(str(data.get("name") or ""), row)
         except ValueError as ex:
             raise HttpError(400, str(ex)) from ex
 

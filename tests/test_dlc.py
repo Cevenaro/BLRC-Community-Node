@@ -362,6 +362,7 @@ class _FakeSlot:
     port: int
     snapshot: Snapshot = field(default_factory=Snapshot)
     players: dict = field(default_factory=dict)
+    held: bool = False
 
 
 class _FakeSupervisor:
@@ -369,17 +370,16 @@ class _FakeSupervisor:
         self.events = events
         self.slots: dict[str, _FakeSlot] = {s.key: s for s in slots}
         self._stopping = False
+        self.files_ready = asyncio.Event()
 
-    async def stop(self, key: str, reason: str = "stopped", forget: bool = False) -> bool:
+    async def stop(self, key: str, reason: str = "stopped", forget: bool = False, hold: bool = False) -> bool:
         self.events.append(f"stop:{key}")
-        self.slots.pop(key, None)
+        self.slots[key].held = hold
         return True
 
-    async def start(self, spec: ServerSpec, wait: bool = True) -> _FakeSlot:
-        key = str(spec.port)
-        self.events.append(f"start:{key}")
-        slot = _FakeSlot(key=key, spec=spec, port=spec.port)
-        self.slots[key] = slot
+    async def bring_back(self, slot: _FakeSlot, wait: bool = True) -> _FakeSlot:
+        self.events.append(f"start:{slot.key}")
+        slot.held = False
         return slot
 
     async def restart(self, key: str) -> _FakeSlot:
@@ -451,7 +451,7 @@ class LinkDlcOrderTests(unittest.IsolatedAsyncioTestCase):
                 def tracked_apply(*args, **kwargs):
                     events.append("apply")
                     # All servers MUST already be stopped when apply runs!
-                    self.assertEqual(sup.slots, {})
+                    self.assertTrue(all(s.held for s in sup.slots.values()))
                     return real_apply(*args, **kwargs)
 
                 with mock.patch.object(self.link.dlc, "apply", side_effect=tracked_apply):
@@ -509,7 +509,7 @@ class LinkDlcOrderTests(unittest.IsolatedAsyncioTestCase):
 
         def tracked_apply(*args, **kwargs):
             events.append("apply")
-            self.assertEqual(sup.slots, {})
+            self.assertTrue(all(s.held for s in sup.slots.values()))
             return real_apply(*args, **kwargs)
 
         with mock.patch.object(self.link.dlc, "apply", side_effect=tracked_apply):
@@ -587,7 +587,7 @@ class LinkDlcOrderTests(unittest.IsolatedAsyncioTestCase):
 
         def tracked_remove(bundle_dir):
             events.append("remove")
-            self.assertEqual(sup.slots, {})
+            self.assertTrue(all(s.held for s in sup.slots.values()))
             return real_remove(bundle_dir)
 
         with mock.patch.object(self.link.dlc, "remove", side_effect=tracked_remove):

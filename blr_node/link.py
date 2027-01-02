@@ -8,7 +8,7 @@ import json
 import os
 import ssl
 import time
-from dataclasses import asdict, is_dataclass, replace
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -613,29 +613,21 @@ class Link:
         occupied = [s for s in slots if self._slot_occupied(s)]
         stop_before = bool(slots) and (mode == "now" or (mode == "when_empty" and not occupied))
 
-        stopped_specs: list[tuple[str, Any]] = []
         restarted_keys: list[str] = []
         try:
-            if stop_before and sup is not None:
+            if sup is not None and (stop_before or not slots):
+                sup.files_ready.clear()
+            if stop_before:
                 logger.info(
                     f"DLC {action} ({bundle_dir}): stopping {len(slots)} server(s) before swap (restart={mode})"
                 )
-                stop_targets = [
-                    (s.key, replace(s.spec, port=s.port) if is_dataclass(s.spec) else s.spec)
-                    for s in slots
-                ]
                 stop_results = await asyncio.gather(
-                    *(sup.stop(key, f"DLC {action}: {bundle_dir}") for key, _spec in stop_targets),
+                    *(sup.stop(s.key, f"DLC {action}: {bundle_dir}", hold=True) for s in slots),
                     return_exceptions=True,
                 )
-                first_stop_err: BaseException | None = None
-                for (key, spec), res_item in zip(stop_targets, stop_results):
-                    if key not in sup.slots:
-                        stopped_specs.append((key, spec))
-                    if isinstance(res_item, BaseException) and first_stop_err is None:
-                        first_stop_err = res_item
-                if first_stop_err is not None:
-                    raise first_stop_err
+                failed = next((r for r in stop_results if isinstance(r, BaseException)), None)
+                if failed is not None:
+                    raise failed
 
             try:
                 res = await asyncio.to_thread(op)
@@ -654,21 +646,18 @@ class Link:
                     ) from ex
                 raise
         finally:
-            if stopped_specs and sup is not None and not getattr(sup, "_stopping", False):
-                for key, spec in stopped_specs:
-                    active_ports = {s.port for s in sup.slots.values()}
-                    spec_port = getattr(spec, "port", 0)
-                    if key in sup.slots or (spec_port and spec_port in active_ports):
-                        continue
+            if sup is not None:
+                sup.files_ready.set()
+            if stop_before and not getattr(sup, "_stopping", False):
+                # Not one that the operator stopped or deleted meanwhile. A restart can have replaced one of `slots`.
+                for slot in [s for s in {id(s): s for s in [*slots, *sup.slots.values()]}.values() if s.held]:
                     try:
-                        new_slot = await sup.start(spec, wait=False)
-                        restarted_keys.append(getattr(new_slot, "key", key))
+                        restarted_keys.append((await sup.bring_back(slot, wait=False)).key)
                     except Exception as ex:
-                        name = getattr(spec, "name", key)
-                        logger.error(f"DLC reload: failed to restart {name} ({key}): {ex!r}")
+                        logger.error(f"DLC reload: failed to restart {slot.spec.name} ({slot.key}): {ex!r}")
 
         if stop_before:
-            reload_info = {"scheduled": restarted_keys, "deferred": []}
+            reload_info = {"scheduled": list(dict.fromkeys(restarted_keys)), "deferred": []}
         else:
             reload_info = await self._reload_servers_for_dlc(mode)
         return {**res, "restarted_servers": reload_info["scheduled"], "deferred_servers": reload_info["deferred"]}
@@ -776,11 +765,15 @@ class Link:
                     if "bot_difficulty" in item:
                         validate_bot_difficulty(item["bot_difficulty"])
                 updated, restarted = [], []
-                for item in incoming:
+                names = {str(item.get("name") or "") for item in incoming}
+                for item, old in zip(incoming, list(existing)):
                     port = int(item.get("port") or 0)
                     name = str(item.get("name") or "")
-                    slot = next((sl for sl in self.supervisor.slots.values()
-                                 if (port and sl.port == port) or sl.spec.name == name), None)
+                    slots = [sl for sl in self.supervisor.slots.values() if not sl.deleted]
+                    slot = next((sl for sl in slots if sl.spec.name == name), None)
+                    if slot is None and name not in existing:   # renamed: the lists are in the same order
+                        slot = next((sl for sl in slots if port and sl.port == port), None) or next(
+                            (sl for sl in slots if sl.spec.name == old and old not in names), None)
                     if slot is None and (name not in existing and port not in by_port):
                         raise ValueError("remote control cannot add or remove server instances")
                     if slot is not None:

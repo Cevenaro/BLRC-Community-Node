@@ -190,8 +190,8 @@ class BotDifficultyTests(RuntimeBase):
         await self.link._order(ws, {"type": kind, "id": 1, **fields})
         return json.loads(ws.send.await_args.args[0])
 
-    async def rotate(self, servers, **options):
-        return await self.panel._set_rotation({"body": json.dumps({"servers": servers, **options}).encode()})
+    async def save(self, name, server):
+        return (await self.panel._save_server({"body": json.dumps({"name": name, "server": server}).encode()}))["result"]
 
     async def test_config_defaults_validation_and_no_native_difficulty(self):
         self.cfg.path.write_text('[[servers]]\nname = "legacy"\n', encoding="utf-8")
@@ -261,8 +261,7 @@ class BotDifficultyTests(RuntimeBase):
         first = a.game
         first.next = Snapshot(game_status=1, game_status_known=True)
         await self.sup._poll(a)
-        result = await self.rotate([{"name": "A", "bot_difficulty": "stock"}, {"name": "B"}])
-        self.assertEqual(result["restarted"], [])
+        self.assertEqual(await self.save("A", {"bot_difficulty": "stock"}), "updated")
         self.assertIs(a.game, first)
         await self.sup._poll(a)
         self.assertEqual(first.changes, ["stock"])
@@ -271,7 +270,7 @@ class BotDifficultyTests(RuntimeBase):
         for row in rows:
             row.pop("bot_difficulty")
         rows[0]["min_players"] = 2
-        await self.rotate(rows)
+        await self.save("A", rows[0])
         rows[1]["min_players"] = 3
         self.assertTrue((await self.order("set_servers", servers=rows))["ok"])
         self.assertTrue((await self.order("configure_server", key=a.key, spec={"min_players": 1}))["ok"])
@@ -282,7 +281,7 @@ class BotDifficultyTests(RuntimeBase):
         rows[1]["bot_difficulty"] = None
         self.assertFalse((await self.order("set_servers", servers=rows))["ok"])
         with self.assertRaises(HttpError) as error:
-            await self.rotate(rows)
+            await self.save("B", rows[1])
         self.assertEqual(error.exception.status, 400)
         self.assertEqual(a.spec.bot_difficulty, "stock")
         self.assertEqual(config_mod.load(self.cfg.path).servers, saved)
@@ -302,21 +301,10 @@ class BotDifficultyTests(RuntimeBase):
         self.assertEqual((result["updated"], result["restarted"]), (["A"], []))
         self.assertEqual(config_mod.load(self.cfg.path).servers, expected)
         expected[1].bot_difficulty = "stock"
-        result = await self.rotate([{"name": "A"}, {"name": "B", "bot_difficulty": "stock"}], existing_only=True)
-        self.assertEqual((result["updated"], result["restarted"]), (["B"], []))
+        self.assertEqual(await self.save("B", {"bot_difficulty": "stock"}), "updated")
         self.assertEqual(config_mod.load(self.cfg.path).servers, expected)
         self.assertEqual((a.game, b.game), games)
         self.assertFalse(any(game.stopped for game in games))
-
-    async def test_sparse_panel_save_cannot_replace_a_changed_roster(self):
-        a = await self.sup.start(self.spec("A", True))
-        b = await self.sup.start(self.spec("B", True))
-        with self.assertRaises(HttpError) as error:
-            await self.rotate([{"name": "A", "bot_difficulty": "easy"}], existing_only=True)
-        self.assertEqual(error.exception.status, 409)
-        self.assertEqual(a.spec.bot_difficulty, "hard")
-        self.assertEqual(list(self.sup.slots.values()), [a, b])
-        self.assertFalse(b.game.stopped)
 
     async def test_missing_component_reports_stock_without_poll_failures(self):
         slot = await self.sup.start(self.spec("A", True))
@@ -745,12 +733,11 @@ class PlayerFilterTests(RuntimeBase):
         slot.snapshot = Snapshot(map="FoxEntry", game_status=1, game_status_known=True, menu_time=45)
 
         # Changing min_players + map rotation applies live without restarting BLR.exe
-        res = await self.sup.set_servers([{
+        res = await self.sup.save_server("Persist", {
             "name": "Persist", "map": "Vertigo", "mode": "TDM",
             "maps": ["Vertigo", "Metro"], "modes": ["TDM"], "min_players": 1, "max_players": 16,
-        }])
-        self.assertEqual(res["updated"], ["Persist"])
-        self.assertEqual(res["restarted"], [])
+        })
+        self.assertEqual(res["result"], "updated")
         self.assertFalse(first.stopped)
         self.assertEqual(slot.spec.min_players, 1)
 
@@ -785,88 +772,334 @@ class OverLimitTests(RuntimeBase):
         self.b = await self.sup.start(self.cfg.servers[2])
         self.panel = Panel(self.cfg, self.sup, None, None)
 
-    async def save(self, servers, **options):
-        return await self.panel._set_rotation({"body": json.dumps({"servers": servers, **options}).encode()})
+    async def save(self, name, /, **server):
+        return (await self.panel._save_server({"body": json.dumps({"name": name, "server": server}).encode()}))["result"]
 
-    def rows(self):
-        return self.panel._rotation()["servers"]
+    async def refused(self, name, /, **server):
+        with self.assertRaises(HttpError) as ctx:
+            await self.save(name, **server)
+        self.assertEqual(ctx.exception.status, 400)
+        return str(ctx.exception)
 
     def running(self):
         return sorted(s.spec.name for s in self.sup.slots.values())
 
+    def waiting(self):
+        return [r["name"] for r in self.panel._servers()["waiting"]]
+
+    def saved(self):
+        return [s.name for s in config_mod.load(self.cfg.path).servers]
+
     async def test_edit_applies_live_and_the_rest_keeps_waiting(self):
-        rows = self.rows()
-        rows[1]["min_players"] = 1
-        res = await self.save(rows)
-        self.assertEqual((res["updated"], res["started"], res["waiting"]), (["A"], [], ["Waiting", "C"]))
+        self.assertEqual(await self.save("A", min_players=1), "updated")
         self.assertEqual(self.a.spec.min_players, 1)
-        self.assertEqual(self.running(), ["A", "B"])
-        self.assertEqual([s.name for s in config_mod.load(self.cfg.path).servers], ["Waiting", "A", "B", "C"])
+        self.assertEqual((self.running(), self.waiting()), (["A", "B"], ["Waiting", "C"]))
+        self.assertEqual(self.saved(), ["Waiting", "A", "B", "C"])
 
     async def test_edit_that_restarts_keeps_its_place(self):
-        rows = self.rows()
-        rows[1]["max_players"] = 24
-        res = await self.save(rows)
-        self.assertEqual((res["restarted"], res["waiting"]), (["A"], ["Waiting", "C"]))
-        self.assertEqual(self.running(), ["A", "B"])
+        self.assertEqual(await self.save("A", max_players=24), "restarted")
+        self.assertEqual((self.running(), self.waiting()), (["A", "B"], ["Waiting", "C"]))
+        self.assertEqual(self.sup.slots[self.a.key].spec.max_players, 24)
 
-    async def request(self, method, path):
-        return await self.panel._api({"method": method, "path": path, "query": "", "headers": {}, "body": b"", "token": ""})
+    async def test_rename_keeps_the_server_running(self):
+        self.assertEqual(await self.save("A", name="A new"), "updated")
+        self.assertFalse(self.a.game.stopped)
+        self.assertEqual((self.running(), self.waiting()), (["A new", "B"], ["Waiting", "C"]))
+        self.assertEqual(self.saved(), ["Waiting", "A new", "B", "C"])
+        self.assertIn("already exists", await self.refused("A new", name="C"))
+        self.assertIn("already exists", await self.refused("Waiting", name="B"))
+        self.assertIn("does not exist", await self.refused("A", min_players=1))
+        self.assertIn("needs a name", await self.refused("Waiting", name=" "))
+
+    async def test_edit_leaves_the_rotation_of_the_others_alone(self):
+        self.b.spec.maps, self.b.spec.map_index, self.b.spec.map = ["OffShore", "Metro"], 1, "Metro"
+        await self.save("A", min_players=1)
+        await self.save("B", min_players=1)
+        self.assertEqual((self.b.spec.map, self.b.spec.map_index), ("Metro", 1))
+
+    async def test_a_broken_server_does_not_block_the_others(self):
+        self.cfg.servers[0].maps = ["NoSuchMap"]
+        self.assertEqual(await self.save("A", min_players=1), "updated")
+        self.assertIn("NoSuchMap", await self.refused("Waiting", min_players=1))
+
+    async def request(self, method, path, query=""):
+        return await self.panel._api({"method": method, "path": path, "query": query, "headers": {}, "body": b"", "token": ""})
 
     async def test_waiting_servers_are_listed_and_can_be_deleted(self):
-        self.cfg.servers[3].name = "C [8X BOTS] 50%/é"
+        self.cfg.servers[3].name = "C [8X BOTS] 50%/é&+"
+        self.cfg.servers[0].name = ".."
         with self.assertRaises(HttpError) as ctx:   # not signed in
-            await self.request("DELETE", "/api/servers/waiting/Waiting")
+            await self.request("DELETE", "/api/servers/waiting", "name=..")
         self.assertEqual(ctx.exception.status, 401)
         with patch.object(self.panel.store, "user_for", return_value={"username": "owner"}):
-            self.assertEqual([r["name"] for r in self.panel._servers()["waiting"]], ["Waiting", "C [8X BOTS] 50%/é"])
-            await self.request("DELETE", "/api/servers/waiting/C%20%5B8X%20BOTS%5D%2050%25%2F%C3%A9")
-            self.assertEqual([s.name for s in config_mod.load(self.cfg.path).servers], ["Waiting", "A", "B"])
+            self.assertEqual(self.waiting(), ["..", "C [8X BOTS] 50%/é&+"])
+            await self.request("DELETE", "/api/servers/waiting", "name=C%20%5B8X%20BOTS%5D%2050%25%2F%C3%A9%26%2B")
+            await self.request("DELETE", "/api/servers/waiting", "name=..")
+            self.assertEqual(self.saved(), ["A", "B"])
             for name in ("A", "missing"):   # a running server is not deleted this way
                 with self.assertRaises(HttpError) as ctx:
-                    await self.request("DELETE", f"/api/servers/waiting/{name}")
+                    await self.request("DELETE", "/api/servers/waiting", f"name={name}")
                 self.assertEqual(ctx.exception.status, 404)
         self.assertEqual(self.running(), ["A", "B"])
 
     async def test_deleting_a_waiting_server_does_not_start_a_stopped_one(self):
         await self.sup.stop(self.b.key, "stopped from the panel")
-        self.assertEqual([r["name"] for r in self.panel._servers()["waiting"]], ["Waiting", "B", "C"])
+        self.assertEqual(self.waiting(), ["Waiting", "B", "C"])
         self.panel._delete_waiting("Waiting")
-        self.assertEqual(self.running(), ["A"])
-        self.assertEqual([r["name"] for r in self.panel._servers()["waiting"]], ["B", "C"])
+        self.assertEqual((self.running(), self.waiting()), (["A"], ["B", "C"]))
 
-    async def test_bot_difficulty_alone_can_be_saved(self):
-        names = [{"name": r["name"]} for r in self.rows()]
-        names[1]["bot_difficulty"] = "easy"
-        await self.save(names, existing_only=True)
-        self.assertEqual(self.a.spec.bot_difficulty, "easy")
-        self.assertEqual(self.running(), ["A", "B"])
+    async def test_only_the_chosen_server_starts(self):
+        self.assertEqual(await self.save("C", max_players=20), "waiting")
+        await self.sup.stop(self.b.key, "stopped from the panel")
+        self.assertEqual(await self.save("C"), "started")
+        self.assertEqual((self.running(), self.waiting()), (["A", "C"], ["Waiting", "B"]))
+        self.assertEqual(self.sup.slots["7778"].spec.max_players, 20)
+
+    async def test_bot_difficulty_can_be_saved_while_another_server_is_stopped(self):
         await self.sup.stop(self.b.key)
-        with self.assertRaises(HttpError) as error:   # B would come back, or a waiting one would start
-            await self.save(names, existing_only=True)
-        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(await self.save("A", bot_difficulty="easy"), "updated")
+        self.assertEqual((self.a.spec.bot_difficulty, self.running()), ("easy", ["A"]))
 
-    async def test_list_can_shrink_but_not_grow(self):
-        rows = self.rows()
-        with self.assertRaises(HttpError) as error:
-            await self.save(rows + [{**rows[1], "name": "New", "port": 0}])
-        self.assertEqual(error.exception.status, 400)
-        self.assertIn("at most 2 servers", str(error.exception))
+    async def test_a_server_can_be_added_only_below_the_limit(self):
+        self.assertIn("at most 2 servers", await self.refused("", name="New"))
         self.assertEqual(len(self.cfg.servers), 4)
-        res = await self.save([r for r in rows if r["name"] != "C"])
-        self.assertEqual(res["waiting"], ["Waiting"])
-        res = await self.save([r for r in self.rows() if r["name"] != "B"])
-        self.assertEqual((res["started"], res["waiting"]), (["Waiting"], []))
-        self.assertEqual(self.running(), ["A", "Waiting"])
+        self.cfg.max_servers = 5
+        self.assertEqual(await self.save("", name="New", map="Metro", mode="TDM"), "started")
+        self.assertEqual(self.running(), ["A", "B", "New"])
+        self.assertEqual(self.saved()[-1], "New")
+
+    async def test_a_waiting_server_whose_port_was_taken_gets_another(self):
+        self.cfg.servers[0].port = self.a.port
+        self.cfg.max_servers = 3
+        self.assertEqual(await self.save("A", min_players=1), "updated")
+        self.assertEqual(self.cfg.servers[0].name, "Waiting")   # its settings were not replaced by those of A
+        self.assertEqual(await self.save("Waiting"), "started")
+        self.assertEqual(self.sup.slots["7779"].spec.name, "Waiting")
+        self.assertIn("in use", await self.refused("A", port=self.b.port))
+        self.assertEqual(await self.save("A", port=7785), "restarted")
+        self.assertEqual(sorted(self.sup.slots), ["7778", "7779", "7785"])
 
     async def test_restart_works_while_more_run_than_allowed(self):
         self.cfg.max_servers = 1
         slot = await self.sup.restart(self.a.key)
         self.assertEqual((slot.state, self.running()), ("running", ["A", "B"]))
-        rows = self.rows()
-        rows[2]["max_players"] = 24
-        self.assertEqual((await self.save(rows))["restarted"], ["B"])
+        self.assertEqual(await self.save("B", max_players=24), "restarted")
         self.assertEqual(self.running(), ["A", "B"])
+
+    def slow_stop(self, slot):
+        """The process of `slot` ends only when the returned event is set."""
+        gate, stop = threading.Event(), slot.game.stop
+        self.addCleanup(gate.set)
+        slot.game.stop = lambda: (gate.wait(10), stop())
+        return gate
+
+    async def test_edit_during_a_restart_is_used_and_kept(self):
+        gate = self.slow_stop(self.a)
+        restart = asyncio.create_task(self.sup.restart(self.a.key))
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.waiting(), ["Waiting", "C"])      # A keeps its place
+        self.assertEqual(await self.save("A", max_players=24, name="A new"), "restarted")
+        gate.set()
+        slot = await restart
+        self.assertEqual((slot.spec.name, slot.spec.max_players, slot.port), ("A new", 24, self.a.port))
+        self.assertEqual((self.running(), self.saved()), (["A new", "B"], ["Waiting", "A new", "B", "C"]))
+
+    async def test_delete_or_stop_during_a_restart_wins(self):
+        for slot, forget in ((self.a, True), (self.b, False)):
+            gate = self.slow_stop(slot)
+            restart = asyncio.create_task(self.sup.restart(slot.key))
+            await asyncio.sleep(0.05)
+            stop = asyncio.create_task(self.sup.stop(slot.key, forget=forget))
+            await asyncio.sleep(0.05)
+            gate.set()
+            self.assertTrue(await stop)
+            with self.assertRaises(ValueError):
+                await restart
+        self.assertEqual((self.running(), self.saved()), ([], ["Waiting", "B", "C"]))
+
+    async def test_a_deleted_server_cannot_be_restarted_or_edited_while_it_stops(self):
+        gate = self.slow_stop(self.a)
+        stop = asyncio.create_task(self.sup.stop(self.a.key, forget=True))
+        await asyncio.sleep(0.05)
+        with self.assertRaises(ValueError):
+            await self.sup.restart(self.a.key)
+        await self.refused("A", min_players=1)
+        self.assertTrue(await self.sup.stop(self.b.key, hold=True))
+        held = asyncio.create_task(self.sup.stop(self.a.key, hold=True))    # as an order for all servers does
+        gate.set()
+        await asyncio.gather(stop, held)
+        self.assertEqual(self.running(), ["B"])
+        self.assertEqual((await self.sup.bring_back(self.b)).state, "running")
+
+    async def test_a_restart_survives_its_caller(self):
+        gate = self.slow_stop(self.a)
+        restart = asyncio.create_task(self.sup.restart(self.a.key))
+        await asyncio.sleep(0.05)
+        restart.cancel()
+        await asyncio.gather(restart, return_exceptions=True)
+        gate.set()
+        await asyncio.sleep(0.2)
+        self.assertIsNot(self.sup.slots[self.a.key], self.a)
+        self.assertEqual(self.running(), ["A", "B"])
+
+    async def test_dlc_order_brings_all_servers_back_except_a_deleted_one(self):
+        link = Link(self.cfg)
+        link.supervisor = self.sup
+        self.cfg.max_servers = 1    # lowered while both run
+        during = []
+
+        def swap():
+            during.append((self.running(), self.waiting(), [s.game.stopped for s in (self.a, self.b)]))
+            asyncio.run_coroutine_threadsafe(self.sup.stop(self.a.key, forget=True), loop).result(5)
+            return {}
+        loop = asyncio.get_running_loop()
+        res = await link._execute_dlc_order("apply", "Maps302", "now", swap)
+        self.assertEqual(during, [(["A", "B"], ["Waiting", "C"], [True, True])])
+        self.assertEqual(res["restarted_servers"], [self.b.key])
+        self.assertEqual((self.running(), self.saved()), (["B"], ["Waiting", "B", "C"]))
+
+    async def test_a_restart_waits_for_a_dlc_order_and_both_report_the_same_server(self):
+        link = Link(self.cfg)
+        link.supervisor = self.sup
+        gate = self.slow_stop(self.a)
+        restart = asyncio.create_task(self.sup.restart(self.a.key))
+        await asyncio.sleep(0.05)
+        alive = []
+
+        def swap():
+            time.sleep(0.1)
+            alive.extend(s.game.pid for s in self.sup.slots.values() if s.game and not s.game.stopped)
+            return {}
+        order = asyncio.create_task(link._execute_dlc_order("apply", "Maps302", "now", swap))
+        await asyncio.sleep(0.05)
+        gate.set()
+        res = await order
+        self.assertEqual(alive, [])
+        self.assertEqual(sorted(res["restarted_servers"]), ["7777", "7778"])
+        self.assertIs(await restart, self.sup.slots["7777"])
+        self.assertEqual(self.running(), ["A", "B"])
+
+    async def test_a_deleted_server_that_will_not_end_does_not_come_back(self):
+        stop, self.a.game.stop = self.a.game.stop, Mock(side_effect=OSError("still running"))
+        with patch.object(supervisor_mod.asyncio, "sleep", AsyncMock()), self.assertRaises(OSError):
+            await self.sup.stop(self.a.key, forget=True)
+        self.assertEqual(self.a.state, "stuck")
+        self.cfg.max_servers = 4
+        self.assertEqual(await self.save("", name="A", map="Metro", mode="TDM"), "started")
+        await asyncio.sleep(0.1)
+        self.assertEqual(await self.save("A", min_players=1), "updated")
+        self.assertEqual([(s.map, s.min_players) for s in self.cfg.servers if s.name == "A"], [("Metro", 1)])
+        self.a.game.stop = stop
+        link = Link(self.cfg)
+        link.supervisor = self.sup
+        await link._execute_dlc_order("apply", "Maps302", "now", dict)
+        self.assertEqual(self.running(), ["A", "B"])
+        self.assertEqual(next(s.spec.map for s in self.sup.slots.values() if s.spec.name == "A"), "Metro")
+        self.assertEqual(sorted(self.saved()), ["A", "B", "C", "Waiting"])
+
+    async def test_a_port_a_server_is_moving_to_is_taken(self):
+        gate = self.slow_stop(self.a)
+        move = asyncio.create_task(self.save("A", port=7785))
+        await asyncio.sleep(0.05)
+        self.assertIn("in use", await self.refused("B", port=7785))
+        self.cfg.max_servers = 5
+        self.assertIn("in use", await self.refused("", name="New", port=7785))
+        self.assertEqual(len(self.cfg.servers), 4)
+        remote = asyncio.create_task(self.sup.configure_server(self.a.key, {"min_players": 1}))
+        await asyncio.sleep(0.05)
+        gate.set()
+        self.assertEqual(await move, "restarted")
+        await remote
+        slot = self.sup.slots["7785"]
+        self.assertEqual((slot.spec.name, slot.spec.min_players, slot.spec.port), ("A", 1, 7785))
+
+    async def test_a_port_can_be_fixed_and_made_automatic_again(self):
+        for port in (7777, 0):
+            self.assertEqual(await self.save("A", port=port), "updated")
+            self.assertEqual(config_mod.load(self.cfg.path).servers[1].port, port)
+            self.assertIn("7777", self.sup.slots)
+            self.assertFalse(self.a.game.stopped)
+        self.assertEqual(await self.save("A", port=0), "unchanged")
+        self.assertEqual(await self.save("A", max_players=24), "restarted")
+        self.assertEqual(self.sup.slots["7777"].spec.max_players, 24)
+
+    async def test_node_start_does_not_start_a_server_twice(self):
+        await self.sup.stop(self.b.key)
+        self.sup._stopping = True       # run() then only starts the saved servers
+        with patch.object(self.sup, "start", AsyncMock()) as start:
+            await self.sup.run()
+        self.assertEqual([c.args[0].name for c in start.await_args_list], ["Waiting", "B", "C"])
+
+    async def test_a_dlc_order_does_not_wait_for_a_server_that_cannot_boot(self):
+        link = Link(self.cfg)
+        link.supervisor = self.sup
+        gate = self.slow_stop(self.a)
+        restart = asyncio.create_task(self.sup.restart(self.a.key))
+        await asyncio.sleep(0.05)
+        with patch.object(RunGame, "boot", lambda game, timeout: 1 / 0 if game.port == 7777 else None):
+            order = asyncio.create_task(link._execute_dlc_order("apply", "Maps302", "now", dict))
+            await asyncio.sleep(0.05)
+            gate.set()
+            await asyncio.wait_for(order, 2)
+            await asyncio.sleep(0.1)
+        self.assertEqual([self.sup.slots[k].state for k in ("7777", "7778")], ["restarting", "running"])
+        await self.sup.stop("7777")
+        with self.assertRaises(ValueError):
+            await restart
+
+    async def test_a_dlc_order_in_the_middle_of_a_restart_leaves_nothing_behind(self):
+        link = Link(self.cfg)
+        link.supervisor = self.sup
+        for steps in range(8):
+            slot = self.sup.slots["7777"]
+            restart = asyncio.create_task(self.sup.restart("7777"))
+            while not (slot.stopper and slot.stopper.done()):
+                await asyncio.sleep(0)
+            for _ in range(steps):
+                await asyncio.sleep(0)
+            res = await link._execute_dlc_order("apply", "Maps302", "now", dict)
+            self.assertEqual(sorted(res["restarted_servers"]), ["7777", "7778"], steps)
+            await asyncio.gather(restart, return_exceptions=True)
+            await asyncio.sleep(0.05)
+            self.assertEqual([s.state for s in self.sup.slots.values()], ["running"] * 2, steps)
+
+    async def test_no_server_starts_while_dlc_files_are_replaced(self):
+        link = Link(self.cfg)
+        link.supervisor = self.sup
+        for slot in (self.a, self.b):
+            await self.sup.stop(slot.key)
+        loop, states = asyncio.get_running_loop(), []
+
+        def swap():
+            asyncio.run_coroutine_threadsafe(self.sup.save_server("A", {}), loop).result(5)
+            time.sleep(0.1)
+            states.extend(s.state for s in self.sup.slots.values())
+            return {}
+        await link._execute_dlc_order("apply", "Maps302", "now", swap)
+        await asyncio.sleep(0.1)
+        self.assertEqual((states, [s.state for s in self.sup.slots.values()]), (["starting"], ["running"]))
+
+    async def test_remote_list_edit_can_rename_a_server_with_an_automatic_port(self):
+        link = Link(self.cfg)
+        link.supervisor, self.cfg.remote_control = self.sup, True
+        ws = AsyncMock()
+        rows = [{"name": s.name, "port": s.port} for s in self.cfg.servers]
+        rows[1]["name"] = "A new"
+        await link._order(ws, {"type": "set_servers", "id": 1, "servers": rows})
+        self.assertTrue(json.loads(ws.send.await_args.args[0])["ok"])
+        self.assertEqual((self.running(), self.saved()), (["A new", "B"], ["Waiting", "A new", "B", "C"]))
+
+    async def test_remote_list_edit_does_not_mix_up_servers_with_the_same_saved_port(self):
+        link = Link(self.cfg)
+        link.supervisor, self.cfg.remote_control = self.sup, True
+        self.cfg.servers[0].port = self.a.port
+        ws = AsyncMock()
+        rows = [{"name": s.name, "port": s.port} for s in self.cfg.servers]
+        rows[1]["min_players"] = 1
+        await link._order(ws, {"type": "set_servers", "id": 1, "servers": rows})
+        self.assertTrue(json.loads(ws.send.await_args.args[0])["ok"])
+        self.assertEqual((self.a.spec.name, self.a.spec.min_players), ("A", 1))
+        self.assertEqual(self.saved(), ["Waiting", "A", "B", "C"])
 
 
 if __name__ == "__main__":

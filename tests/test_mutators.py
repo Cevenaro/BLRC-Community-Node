@@ -298,9 +298,9 @@ class LiveEditTests(RuntimeBase):
         self.assertEqual(config_mod.load(self.cfg.path).servers[0].mutators, {"infinite_sprint": True, "loadout": CODE})
         row = {"name": "A", "map": slot.spec.map, "mode": slot.spec.mode, "maps": slot.spec.maps, "modes": slot.spec.modes,
                "max_players": slot.spec.max_players}
-        await self.sup.set_servers([row])
+        await self.sup.save_server("A", row)
         self.assertEqual(slot.spec.mutators, {"infinite_sprint": True, "loadout": CODE})
-        await self.sup.set_servers([{**row, "mutators": {}}])
+        await self.sup.save_server("A", {**row, "mutators": {}})
         self.assertEqual(slot.spec.mutators, {})
         self.assertFalse(game.stopped)
 
