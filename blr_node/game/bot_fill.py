@@ -4,8 +4,9 @@ The stock game reads `?NumBots=` as a number of bots on top of the players. A bo
 server is full, so 8 bots and 3 players are 11 in the match. This changes three script functions of FoxGame in memory:
 
 - `CheckBotCount` now fills up to min(MaxBotCount, MaxPlayers) with players and bots together, and takes bots out above
-  that, from the larger team first. In the lobby before the first match bots have no team. It also sets the timer that
-  runs it every 5 seconds: the game does that in PostBeginPlay, but not here, where the world starts before it is a server.
+  that, from the larger team first. During a match it also moves a bot when one team has at least two more than the
+  other. It sets the timer that runs it every 5 seconds: the game does that in PostBeginPlay, but not here, where the
+  world starts before it is a server.
 - `Login` and `SwitchPlayerFromSpectateMode` run when a player starts to play. They call it instead of taking out a bot
   only above MaxPlayers, so a bot leaves at once.
 
@@ -19,6 +20,7 @@ import struct
 from .uobject import CLASS, NAME
 
 NEXT, SUPER, CHILDREN, SCRIPT = 0x3C, 0x48, 0x4C, 0x54   # UField::Next, UStruct::SuperField, Children and Script
+INNER = PROPERTY_CLASS = 0x70                            # UArrayProperty::Inner, UObjectProperty::PropertyClass
 MAX_SCRIPT = 0x4000
 CHECK_BOT_COUNT_SIZE = 527
 EVERY_SECONDS = 5.0
@@ -28,7 +30,9 @@ LET, JUMP, JUMP_IF_NOT, SKIP, END = b"\x0f", b"\x06", b"\x07", b"\x18", b"\x16"
 RETURN, END_OF_SCRIPT = b"\x04\x0b", b"\x53"
 ZERO, ONE, TRUE, NONE, DEFAULT = b"\x25", b"\x26", b"\x27", b"\x2a", b"\x4a"
 FLOAT, NAME_CONST, SET_TIMER = b"\x1e", b"\x21", b"\x61\x18"
-AND, ADD, SUB, LESS, MORE, MIN, CLAMP, DECREMENT = b"\x82", b"\x92", b"\x93", b"\x96", b"\x97", b"\xf9", b"\xfb", b"\xa6"
+NOT, AND, ADD, SUB, LESS, MORE = b"\x81", b"\x82", b"\x92", b"\x93", b"\x96", b"\x97"
+MIN, CLAMP, DECREMENT = b"\xf9", b"\xfb", b"\xa6"
+ELEMENT, OF_OBJECT = b"\x10", b"\x19"
 
 
 class Unexpected(ValueError):
@@ -41,6 +45,11 @@ def _int(value: int) -> bytes:
 
 def _w(value: int) -> bytes:
     return struct.pack("<H", value)
+
+
+def _if(before: bytes, condition: bytes, body: bytes) -> bytes:
+    """`if (condition) body`, as the script that follows `before`."""
+    return JUMP_IF_NOT + _w(len(before) + 3 + len(condition) + len(body)) + condition + body
 
 
 class Script:
@@ -80,6 +89,13 @@ class Script:
     def member(self, cls: int, name: str) -> bytes:
         return b"\x01" + struct.pack("<Q", self.child(cls, name, "IntProperty"))
 
+    def team_size(self, team: bytes) -> bytes:
+        """Teams[team].ValidPlayerSize: the players and bots in a team, as the game counts them."""
+        teams = self.child(self.fox, "Teams", "ArrayProperty")
+        info = self._class(self.proc.u32(self.proc.u32(teams + INNER) + PROPERTY_CLASS), "FoxTeamInfo")
+        size = self.member(info, "ValidPlayerSize")
+        return OF_OBJECT + ELEMENT + team + b"\x01" + struct.pack("<Q", teams) + _w(len(size)) + size[1:] + b"\0" + size
+
     def fname(self, name: str) -> bytes:
         """The name of a function, as the script and the engine write it."""
         return self.proc.read(self.function(name) + NAME, 8)
@@ -115,37 +131,51 @@ def check_bot_count(s: Script) -> tuple[bytes, bytes]:
              + JUMP_IF_NOT + _w(0x20C) + MORE + bots + wanted + END)
 
     # SetTimer(5.0, true, 'CheckBotCount');
+    # if (!IsInEntryMap()) KillRandomBot(255);
     # for (NeededBotCount = 48; ; ) {
     #     BotCount = 0; PlayerCount = 0; GetNumBotsAndPlayers(BotCount, PlayerCount);
     #     PlayerCount = BotCount + PlayerCount - Min(MaxBotCount, MaxPlayers);
     #     if (PlayerCount < 0) { SpawnRandomBots(0 - PlayerCount); return; }
-    #     if (!(PlayerCount > 0 && BotCount > 0 && NeededBotCount > 0)) return;
-    #     NeededBotCount--;
-    #     if (NeededBotCount > 31) KillRandomBot(1 - GetForcedTeam(none, 0));
-    #     else if (NeededBotCount > 15) KillRandomBot(GetForcedTeam(none, 0));
-    #     else KillRandomBot(255);
+    #     if (NeededBotCount <= 0) return;
+    #     if (PlayerCount > 0 && BotCount > 0) {
+    #         NeededBotCount--;
+    #         if (NeededBotCount > 31) KillRandomBot(1 - GetForcedTeam(none, 0));
+    #         else if (NeededBotCount > 15) KillRandomBot(GetForcedTeam(none, 0));
+    #         else KillRandomBot(255);
+    #         continue;
+    #     }
+    #     if (IsInEntryMap()) return;
+    #     BotCount = GetForcedTeam(none, 0);
+    #     if (Teams[1 - BotCount].ValidPlayerSize - Teams[BotCount].ValidPlayerSize <= 1) return;
+    #     KillRandomBot(1 - BotCount); NeededBotCount = 0;
     # }
-    # GetForcedTeam(none, 0) is the smaller team, which the next bot would join, or 0 in a mode without teams. KillRandomBot
-    # does nothing without a bot in that team, so 16 rounds take bots from the larger team, 16 from the other, and 16 those
-    # without a team: a server has at most 16 bots.
-    smaller = team + NONE + ZERO + END
-    new = (SET_TIMER + FLOAT + struct.pack("<f", EVERY_SECONDS) + TRUE + NAME_CONST + s.fname("CheckBotCount") + DEFAULT + END
-           + LET + needed + _int(48))
-    loop = len(new)
+    # GetForcedTeam(none, 0) is the smaller team, which the next bot joins, or 0 in a mode without teams. KillRandomBot(255)
+    # takes a bot without a team. In the lobby (the entry map) new bots have no team: the countdown gives them one. A bot
+    # that comes after that has none in the match and would never spawn, so it leaves there, and the next one gets a team.
+    # KillRandomBot does nothing without a bot in that team, so up to 16 rounds take bots from the larger team, 16 from
+    # the other, and 16 those without a team. If more are left, the next check goes on.
+    # At the end the teams can still be two or more apart: the game gives out teams before a match by the order in which
+    # everyone came. Then a bot of the larger team leaves, and the next round puts one in the smaller team.
+    smaller, no_team, in_lobby = team + NONE + ZERO + END, _int(255), s.call("IsInEntryMap") + END
+    new = SET_TIMER + FLOAT + struct.pack("<f", EVERY_SECONDS) + TRUE + NAME_CONST + s.fname("CheckBotCount") + DEFAULT + END
+    teamless = kill + no_team + END
+    new += _if(new, NOT + in_lobby + END, teamless) + LET + needed + _int(48)
+    again = JUMP + _w(len(new))
     new += LET + bots + ZERO + LET + players + ZERO + count
     new += LET + players + SUB + ADD + bots + players + END + MIN + wanted + seats + END + END
-    fill = LESS + players + ZERO + END
-    fill_body = spawn + SUB + ZERO + players + END + END + RETURN
-    new += JUMP_IF_NOT + _w(len(new) + 3 + len(fill) + len(fill_body)) + fill + fill_body
-    some_bots, rounds_left = MORE + bots + ZERO + END, MORE + needed + ZERO + END
-    over = (AND + AND + MORE + players + ZERO + END + SKIP + _w(len(some_bots) + 1) + some_bots + END
-            + SKIP + _w(len(rounds_left) + 1) + rounds_left + END)
+    new += _if(new, LESS + players + ZERO + END, spawn + SUB + ZERO + players + END + END + RETURN)
+    new += _if(new, LESS + needed + ONE + END, RETURN)
+    some_bots = MORE + bots + ZERO + END
+    over = AND + MORE + players + ZERO + END + SKIP + _w(len(some_bots) + 1) + some_bots + END
+    inside = new + JUMP_IF_NOT + _w(0) + over
     body = DECREMENT + needed + END
-    for rounds, leaves in (31, SUB + ONE + smaller + END), (15, smaller):
-        first, take = MORE + needed + _int(rounds) + END, kill + leaves + END + JUMP + _w(loop)
-        body += JUMP_IF_NOT + _w(len(new) + 3 + len(over) + len(body) + 3 + len(first) + len(take)) + first + take
-    body += kill + _int(255) + END + JUMP + _w(loop)
-    new += JUMP_IF_NOT + _w(len(new) + 3 + len(over) + len(body)) + over + body + RETURN
+    body += _if(inside + body, MORE + needed + _int(31) + END, kill + SUB + ONE + smaller + END + END + again)
+    body += _if(inside + body, MORE + needed + _int(15) + END, kill + smaller + END + again)
+    new += _if(new, over, body + teamless + again)
+    new += _if(new, in_lobby, RETURN) + LET + bots + smaller
+    larger = SUB + ONE + bots + END
+    new += _if(new, LESS + SUB + s.team_size(larger) + s.team_size(bots) + END + _int(2) + END, RETURN)
+    new += kill + larger + END + LET + needed + ZERO + again
     return stock, new
 
 

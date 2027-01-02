@@ -9,7 +9,8 @@ from blr_node.game.process import GameProcess
 from blr_node.game.uobject import CLASS, NAME
 
 # The game's own code around the change, with the names of one run of BLR.exe 1.40.
-COUNT, SPAWN, KILL = 0xC19F, 0xDE8F, 0xC86B
+COUNT, SPAWN, KILL, LOBBY = 0xC19F, 0xDE8F, 0xC86B, 0xC73D
+TEAMS, TEAM_SIZE = 0x1487D500, 0x1489C010
 STOCK_CHECK = bytes.fromhex(
     "1b9fc10000000000000050b089140000000000e0af8914000000001607ad0082960050b089140000000001402f6212000000001618200096"
     "920050b089140000000000e0af891400000000160120dfa5140000000016160f00c0b0891400000000fb9301402f6212000000000050b089"
@@ -43,7 +44,8 @@ class Memory:
         self.code = {}
         integer = lambda name, at: self.object(name, "IntProperty", at)
         functions = [self.object(name, "Function", index=index) for name, index in (
-            ("GetForcedTeam", 0x77), ("GetNumBotsAndPlayers", COUNT), ("SpawnRandomBots", SPAWN), ("KillRandomBot", KILL))]
+            ("GetForcedTeam", 0x77), ("GetNumBotsAndPlayers", COUNT), ("SpawnRandomBots", SPAWN), ("KillRandomBot", KILL),
+            ("IsInEntryMap", LOBBY))]
         for name, tail, variables in (
                 ("CheckBotCount", STOCK_CHECK, {"BotCount": 0x1489B050, "PlayerCount": 0x1489AFE0, "NeededBotCount": 0x1489B0C0}),
                 ("Login", STOCK_LOGIN, {"PlayerCount": 0x12621960, "BotCount": 0x126219D0}),
@@ -55,7 +57,11 @@ class Memory:
             self.write(self.code[name], code)
             self.write(function + bot_fill.SCRIPT, struct.pack("<Ii", self.code[name], len(code)))
             functions.append(function)
-        self.children(fox, [self.object("MaxBotCount", "FloatProperty"), integer("MaxBotCount", 0x12622F40), *functions])
+        teams, team, team_info = self.object("Teams", "ArrayProperty", TEAMS), self.object("Teams", "ObjectProperty"), self.object("FoxTeamInfo", "Class")
+        self.word(teams + bot_fill.INNER, team)
+        self.word(team + bot_fill.PROPERTY_CLASS, team_info)
+        self.children(team_info, [integer("ValidPlayerSize", TEAM_SIZE)])
+        self.children(fox, [self.object("MaxBotCount", "FloatProperty"), integer("MaxBotCount", 0x12622F40), teams, *functions])
         self.children(info, [integer("MaxPlayers", 0x14A5DF20)])
 
     def allot(self, size):
@@ -114,7 +120,7 @@ class World:
 
     def __init__(self, memory, wanted, seats=16, bots=(), players=(), mode="teams"):
         self.memory, self.bots, self.players, self.mode = memory, list(bots), list(players), mode
-        self.values = {0x12622F40: wanted, 0x14A5DF20: seats}
+        self.values, self.killed = {0x12622F40: wanted, 0x14A5DF20: seats}, 0
 
     def smaller_team(self):
         if self.mode == "alone":
@@ -130,8 +136,12 @@ class World:
             for _ in range(arguments[0][1]):
                 self.bots.append(255 if self.mode == "lobby" else self.smaller_team())
         elif name == KILL:
+            self.killed += 1
             if arguments[0][1] in self.bots:
                 self.bots.remove(arguments[0][1])
+        elif name == LOBBY:
+            assert not arguments
+            return self.mode == "lobby"
         else:
             assert name == 0x77 and [value for _, value in arguments] == [None, 0]
             return self.smaller_team()
@@ -162,6 +172,19 @@ class World:
         elif op in (0x25, 0x26, 0x2A, 0x2C):
             self.at += op == 0x2C
             return None, {0x25: 0, 0x26: 1, 0x2A: None}.get(op, code[self.at - 1])
+        elif op == 0x19:   # Teams[index].ValidPlayerSize, as in GetTeamIndexToJoinForBot
+            assert code[self.at] == 0x10
+            self.at += 1
+            team = self.step(code)[1]
+            size = struct.pack("<Q", TEAM_SIZE)
+            rest = b"\x01" + struct.pack("<Q", TEAMS) + b"\x09\0" + size + b"\0\x01" + size
+            assert team in (0, 1) and code[self.at:self.at + len(rest)] == rest
+            self.at += len(rest)
+            return None, (self.bots + self.players).count(team)
+        elif op == 0x81:
+            value = self.step(code)[1]
+            self.end(code)
+            return None, not value
         elif op == 0x0F:
             variable = self.step(code)[0]
             self.values[variable] = self.step(code)[1]
@@ -234,6 +257,28 @@ class BotFillTests(unittest.TestCase):
         self.assertEqual(after_a_match.check(), (2, 3, 0), "bots keep their team after a match")
         self.assertEqual(World(memory, 8, players=(0, 1) * 4, bots=(0, 1, 0, 1, 255, 255), mode="lobby").check(), (0, 0, 0))
         self.assertEqual(World(memory, 8, players=(0,), bots=(0,) * 8, mode="alone").check(), (7, 0, 0))
+        everyone_there = World(memory, 8, players=(0,), bots=(0,) * 7, mode="alone")
+        self.assertEqual((everyone_there.check(), everyone_there.killed), ((7, 0, 0), 1), "only the look for a bot without a team")
+
+    def test_a_bot_that_came_in_the_countdown_gets_a_team(self):
+        memory = self.patched()
+        match = World(memory, 8, players=(0, 1), bots=(0, 1, 0, 1, 0, 255))
+        self.assertEqual(match.check(), (3, 3, 0))
+        match = World(memory, 6, bots=(0, 1, 0, 1, 255, 255))
+        self.assertEqual([match.check() for _ in range(3)], [(2, 3, 1), (3, 3, 0), (3, 3, 0)], "one each time")
+
+    def test_teams_two_apart_are_evened_out(self):
+        memory = self.patched()
+        match = World(memory, 4, players=(0, 1, 1), bots=(1,))
+        self.assertEqual(match.check(), (1, 0, 0), "1 v 3 becomes 2 v 2")
+        killed = match.killed
+        self.assertEqual((match.check(), match.killed), ((1, 0, 0), killed + 1), "and stays so")
+        match = World(memory, 8, players=(0, 1, 0, 1, 1), bots=(0, 1, 1))
+        self.assertEqual(match.check(), (2, 1, 0), "3 v 5 becomes 4 v 4")
+        self.assertEqual(World(memory, 7, players=(0, 1, 1), bots=(0, 0, 1, 1)).check(), (2, 2, 0), "3 v 4 is even enough")
+        self.assertEqual(World(memory, 6, players=(1, 1, 1, 1), bots=(0, 0)).check(), (2, 0, 0), "no bot in the larger team")
+        self.assertEqual(World(memory, 2, players=(1, 1, 1)).check(), (0, 0, 0))
+        self.assertEqual(World(memory, 4, players=(0, 1, 1), bots=(1,), mode="lobby").check(), (0, 1, 0), "the countdown does it")
 
     def test_a_join_runs_the_check(self):
         memory = Memory()

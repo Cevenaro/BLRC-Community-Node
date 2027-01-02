@@ -208,7 +208,7 @@ as `v1.13`) publishes it.
 
 ## Server Customisation Notes
 
-- **Bots:** Bots make room for players. With `bots = 8`, an empty server has 8 bots, 3 players play with 5 bots, and from 8 players on there are none. A bot leaves as soon as a player joins, and comes back within 5 seconds after one leaves. The game takes at most 16. Onslaught has its own enemies and ignores this.
+- **Bots:** Bots make room for players. With `bots = 8`, an empty server has 8 bots, 3 players play with 5 bots, and from 8 players on there are none. A bot leaves as soon as a player joins, and comes back within 5 seconds after one leaves. In the first match after a start the game takes at most 16. Onslaught has its own enemies and ignores this.
 - **`min_players`:** Human players required in `FoxIntermission` before the match countdown begins (`1` allows solo start; `0` uses the stock default of `2`).
 - **Mutators:** set per lobby, or per match in a playlist, in **Web Panel -> Game servers -> Customise** (gravity, jump, sprint, health, headshots only, forced or disabled weapons, gear, and depot items).
 - **Bot tuning:** `bot_difficulty` is `stock`, `easy`, `normal`, `hard`, or `veteran`. Fine tuning is in `data/bots.toml`, written on the first start with bots.
