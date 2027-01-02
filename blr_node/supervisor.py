@@ -908,6 +908,10 @@ class Supervisor:
                 + (f"was killed by the watchdog ({killed})" if killed else f"exited (code {code})")
                 + f" [{ctx}]"
             )
+            try:
+                await asyncio.to_thread(game.stop)   # closes the handles of the process
+            except Exception as ex:
+                logger.warning(f"{slot.spec.name}: could not clean up the old process: {ex!r}")
             await self._end_match(slot, aborted=True)
             await self.emit({"type": "server_stopped", "key": slot.key,
                              "reason": f"hung ({killed})" if killed else f"crashed (code {code})"})

@@ -1089,6 +1089,16 @@ class OverLimitTests(RuntimeBase):
         self.assertTrue(json.loads(ws.send.await_args.args[0])["ok"])
         self.assertEqual((self.running(), self.saved()), (["A new", "B"], ["Waiting", "A new", "B", "C"]))
 
+    async def test_the_handles_of_a_game_that_exited_are_closed(self):
+        old = self.a.game
+        old.stopped = True   # the process ended by itself
+        with patch.object(self.sup, "_backoff", AsyncMock()):
+            await self.sup._poll(self.a)
+        self.assertTrue(old.cancelled.is_set())   # stop() was called
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.a.state, "running")
+        self.assertIsNot(self.a.game, old)
+
     async def test_remote_list_edit_does_not_mix_up_servers_with_the_same_saved_port(self):
         link = Link(self.cfg)
         link.supervisor, self.cfg.remote_control = self.sup, True
