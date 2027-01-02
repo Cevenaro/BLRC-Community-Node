@@ -15,7 +15,7 @@ from pathlib import Path
 
 from ..catalog import CUSTOM_MAPS, MODES, find_map
 from ..custom_maps import map_folders, pcconsole_of
-from . import map_packs
+from . import bot_fill, map_packs
 from .career import harvest_pri_career, harvest_weapon_kills, weapon_career_suffix
 from .combat import Combatant
 from .balance_cdo import (
@@ -250,6 +250,7 @@ class GameProcess:
         self._log_netmode("after open")
         self.engine.mark_server()
         time.sleep(1)
+        self._patch_bot_fill()   # before the first player can join
         self.login_main()
         self.relisten()
         if not self.engine.net_driver():
@@ -556,6 +557,18 @@ class GameProcess:
                 return True
         except Exception as exc:
             log.warning(f"could not patch FoxSpecialMove_AIEntry.CleanUpSpecialMove: {exc}")
+        return False
+
+    def _patch_bot_fill(self) -> bool:
+        """Lets a bot leave for each player, so that `bots` is what players and bots fill up to. True when it does."""
+        log = logging.getLogger("blr_node")
+        try:
+            if bot_fill.patch(self.engine, self.objects, self.layout.off("WorldInfo", "Game"),
+                              self._class_ptr("FoxGameMP_TDM")):
+                log.info("patched FoxGame.CheckBotCount in RAM: bots make room for players")
+            return True
+        except Exception as exc:
+            log.warning(f"port {self.port}: bots stay when players join, could not patch FoxGame.CheckBotCount: {exc}")
         return False
 
     def _clear_world_tournament_mode(self) -> None:

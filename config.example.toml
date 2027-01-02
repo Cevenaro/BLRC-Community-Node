@@ -44,8 +44,8 @@ ticket_timeout = 8
 name = "Community TDM"
 map = "HeloDeck"                # HeloDeck, Metro, Vertigo, OffShore, HeavyMetal, Deadlock, SeaPort, Slumlord, ...
 mode = "TDM"                    # DM, TDM, KC, CP, TKOTH, CTF, CTDM, SND, LTS, LMS, EOTS, PL, OS
-max_players = 16                # Total slots (bots count toward max_players; use 32 if running 16 bots)
-bots = 8
+max_players = 16                # Total slots
+bots = 8                        # Players and bots together fill up to this: a bot leaves for each player. At most 16 in the first match after a start
 min_players = 1                 # Humans needed in FoxIntermission to start the match countdown (0 = game default 2)
 goal_score = 0                  # 0 = mode default
 time_limit = 0                  # Minutes, 0 = mode default
